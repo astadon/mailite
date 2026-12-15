@@ -1,0 +1,23 @@
+{
+  "name": "mailite",
+  "version": "0.1.0",
+  "description": "轻邮 Mailite —— 跨平台轻量邮箱管理工具",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/cli.js",
+    "test": "node --test",
+    "tauri:dev": "cargo tauri dev",
+    "tauri:build": "npm run desktop:build",
+    "desktop:build": "node scripts/build-desktop.mjs"
+  },
+  "dependencies": {
+    "imapflow": "^2.12.4",
+    "mailparser": "^3.15.5",
+    "nodemailer": "^10.6.7",
+    "sanitize-html": "^2.17.5"
+  }
+}

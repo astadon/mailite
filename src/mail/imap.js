@@ -1,0 +1,953 @@
+import { createHash } from 'node:crypto';
+
+import { ImapFlow } from 'imapflow';
+import { simpleParser } from 'mailparser';
+
+import { sanitizeMailHtml } from '../security.js';
+import { MailError } from './errors.js';
+
+export const IMAP_TIMEOUT_MS = 20000;
+const SNIPPET_FETCH_BYTES = 8192;
+const SNIPPET_MAX_LENGTH = 160;
+const IDLE_CONNECTION_MS = 5 * 60 * 1000;
+
+/** 创建 IMAP 客户端；后续 Task 4 的文件夹/邮件读写可复用该工厂。 */
+export function createImapClient({ host, port, secure, user, pass, timeoutMs = 15000 }) {
+  return new ImapFlow({
+    host,
+    port,
+    secure: Boolean(secure),
+    auth: { user, pass },
+    logger: false,
+    connectionTimeout: timeoutMs,
+    greetingTimeout: timeoutMs,
+    socketTimeout: timeoutMs,
+    tls: { rejectUnauthorized: true },
+  });
+}
+
+function accountCredentials(account, timeoutMs) {
+  return {
+    host: account.imap.host,
+    port: account.imap.port,
+    secure: account.imap.secure,
+    user: account.email,
+    pass: account.secret,
+    timeoutMs,
+  };
+}
+
+/** 同一账户复用一条 IMAP 连接，避免每次操作都重新 TCP/TLS 握手与登录。 */
+const imapPool = new Map();
+
+function connectionKey(account) {
+  const host = account?.imap?.host || '';
+  const port = account?.imap?.port || '';
+  const user = account?.email || '';
+  const id = account?.id || `${host}:${port}:${user}`;
+  // 凭据指纹参与键名：修改授权码后自动使用新连接，旧连接到期后关闭。
+  const fingerprint = createHash('sha256').update(String(account?.secret || '')).digest('hex').slice(0, 12);
+  return `${id}|${host}|${port}|${user}|${fingerprint}`;
+}
+
+function dropPoolEntry(entry) {
+  clearTimeout(entry.timer);
+  entry.timer = null;
+  if (imapPool.get(entry.key) === entry) imapPool.delete(entry.key);
+}
+
+function closePoolEntry(entry) {
+  entry.state = 'closed';
+  dropPoolEntry(entry);
+  try {
+    const closing = entry.client.logout();
+    if (closing && typeof closing.catch === 'function') {
+      closing.catch(() => {
+        try {
+          entry.client.close();
+        } catch {
+          // 关闭失败忽略。
+        }
+      });
+    }
+  } catch {
+    try {
+      entry.client.close();
+    } catch {
+      // 关闭失败忽略。
+    }
+  }
+}
+
+function scheduleIdleClose(entry) {
+  clearTimeout(entry.timer);
+  entry.timer = setTimeout(() => {
+    entry.timer = null;
+    if (entry.state !== 'open' || entry.active > 0) return;
+    closePoolEntry(entry);
+  }, IDLE_CONNECTION_MS);
+  if (typeof entry.timer.unref === 'function') entry.timer.unref();
+}
+
+function createPoolEntry(account, timeoutMs, key) {
+  const client = createImapClient(accountCredentials(account, timeoutMs));
+  const entry = {
+    key,
+    client,
+    state: 'connecting',
+    active: 0,
+    timer: null,
+    connecting: null,
+  };
+  const onClosed = () => {
+    entry.state = 'closed';
+    dropPoolEntry(entry);
+  };
+  client.on('close', onClosed);
+  client.on('error', onClosed);
+  entry.connecting = client
+    .connect()
+    .then(() => {
+      entry.state = 'open';
+      return entry;
+    })
+    .catch((error) => {
+      entry.state = 'closed';
+      dropPoolEntry(entry);
+      throw error;
+    });
+  return entry;
+}
+
+async function acquirePoolEntry(account, timeoutMs) {
+  const key = connectionKey(account);
+  let entry = imapPool.get(key);
+  if (entry && entry.state === 'open' && !entry.client.usable) {
+    closePoolEntry(entry);
+    entry = null;
+  }
+  if (entry && entry.state === 'closed') {
+    dropPoolEntry(entry);
+    entry = null;
+  }
+  if (!entry) {
+    entry = createPoolEntry(account, timeoutMs, key);
+    imapPool.set(key, entry);
+  }
+  const ready = entry.state === 'connecting' ? await entry.connecting : entry;
+  clearTimeout(ready.timer);
+  ready.timer = null;
+  ready.active += 1;
+  return ready;
+}
+
+function releasePoolEntry(entry) {
+  entry.active = Math.max(0, entry.active - 1);
+  if (entry.state === 'open' && entry.active === 0) scheduleIdleClose(entry);
+}
+
+/** 同一条连接允许并发命令，邮箱锁由 ImapFlow 内部排队协调；空闲 5 分钟后自动登出释放。 */
+async function withImapClient(account, fn, { timeoutMs = IMAP_TIMEOUT_MS } = {}) {
+  const entry = await acquirePoolEntry(account, timeoutMs);
+  try {
+    return await fn(entry.client);
+  } finally {
+    releasePoolEntry(entry);
+  }
+}
+
+/** 连接 IMAP 并只读打开 INBOX，用于校验账户可用性。 */
+export async function verifyImapConnection({ host, port, secure, user, pass, timeoutMs = 15000 }) {
+  const client = createImapClient({ host, port, secure, user, pass, timeoutMs });
+  try {
+    await client.connect();
+    const lock = await client.getMailboxLock('INBOX', { readOnly: true });
+    lock.release();
+  } finally {
+    try {
+      await client.logout();
+    } catch {
+      try {
+        client.close();
+      } catch {
+        // 关闭失败忽略，避免覆盖原始错误。
+      }
+    }
+  }
+}
+
+function toCount(value) {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? number : 0;
+}
+
+function toIsoDate(value) {
+  if (!value) return null;
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+/** 将 HTML 转为可读纯文本，用于纯文本兜底与摘要。 */
+export function htmlToPlainText(html) {
+  let value = String(html || '');
+  value = value
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    // 截断的 HTML 可能没有闭合标签：去掉未闭合的样式/脚本尾部。
+    .replace(/<(script|style)\b[\s\S]*$/i, ' ')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|tr|h[1-6]|blockquote|pre)>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    // 前缀在标签中间被截断时，去掉末尾不完整的标签。
+    .replace(/<[a-z!/][^>]*$/i, ' ');
+  value = value.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (match, entity) => {
+    const key = entity.toLowerCase();
+    if (key.startsWith('#x')) {
+      const code = Number.parseInt(key.slice(2), 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : match;
+    }
+    if (key.startsWith('#')) {
+      const code = Number.parseInt(key.slice(1), 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : match;
+    }
+    const named = {
+      amp: '&',
+      lt: '<',
+      gt: '>',
+      quot: '"',
+      apos: "'",
+      nbsp: ' ',
+    };
+    return Object.prototype.hasOwnProperty.call(named, key) ? named[key] : match;
+  });
+  return value
+    .replace(/[ \t\f\v]+/g, ' ')
+    .replace(/\n\s*\n+/g, '\n\n')
+    .trim();
+}
+
+/** 压缩空白并截断为列表摘要。 */
+export function makeSnippet(text, maxLength = SNIPPET_MAX_LENGTH) {
+  const value = String(text || '').replace(/\s+/g, ' ').trim();
+  if (value.length <= maxLength) return value;
+  return `${value.slice(0, maxLength)}…`;
+}
+
+/** 搜索主题、发件人或收件人；可按未读（unreadOnly）与星标（flaggedOnly）筛选。中文会由 ImapFlow 以 UTF-8 literal 发送。 */
+export function buildSearchQuery(term, { unreadOnly = false, flaggedOnly = false } = {}) {
+  const value = String(term || '').trim();
+  const query = {};
+  if (value) query.or = [{ subject: value }, { from: value }, { to: value }];
+  if (unreadOnly) query.seen = false;
+  if (flaggedOnly) query.flagged = true;
+  return query;
+}
+
+/** 根据邮件总数计算某页对应的序号范围（IMAP 序号从 1 开始，越大越新）。 */
+export function calculatePageRange({ page = 1, pageSize = 20, total = 0 } = {}) {
+  const offset = (page - 1) * pageSize;
+  const count = Number.isFinite(total) && total > 0 ? total : 0;
+  if (count === 0 || offset >= count) {
+    return { start: 0, end: 0, offset, empty: true };
+  }
+  const end = count - offset;
+  const start = Math.max(1, end - pageSize + 1);
+  return { start, end, offset, empty: false };
+}
+
+/** 判断文件夹路径是否指向废件箱（specialUse 或常见名称）。 */
+export function isTrashFolder(folder) {
+  const value = String(folder || '');
+  const name = value.split(/[\\/]/).filter(Boolean).pop() || value;
+  return /^(trash|deleted(\s+messages)?|已删除(邮件)?|废件箱)$/i.test(name);
+}
+
+function isTrashSpecialUse(specialUse) {
+  return typeof specialUse === 'string' && /^\\trash$/i.test(specialUse);
+}
+
+function formatAddressList(addressObject) {
+  if (!addressObject) return [];
+  const entries = Array.isArray(addressObject) ? addressObject : [addressObject];
+  const result = [];
+  for (const entry of entries) {
+    if (Array.isArray(entry?.value)) {
+      // mailparser 的地址结构：{ value: [{ name, address }] }
+      for (const value of entry.value) {
+        result.push({ name: value?.name || '', address: value?.address || '' });
+      }
+    } else if (entry && (entry.name || entry.address)) {
+      // IMAP envelope 的地址结构：{ name, address }
+      result.push({ name: entry.name || '', address: entry.address || '' });
+    }
+  }
+  return result;
+}
+
+/** 递归判断 BODYSTRUCTURE 是否包含附件；内嵌图片（image/*）不计为附件。 */
+export function hasAttachmentParts(structure) {
+  if (!structure || typeof structure !== 'object') return false;
+  const children = Array.isArray(structure.childNodes) ? structure.childNodes : [];
+  const type = String(structure.type || '').toLowerCase();
+  if (type.startsWith('multipart/') || children.length > 0) {
+    return children.some((child) => hasAttachmentParts(child));
+  }
+  if (String(structure.disposition || '').toLowerCase() === 'attachment') return true;
+  const filename = structure.dispositionParameters?.filename || structure.parameters?.name || '';
+  return Boolean(String(filename).trim()) && !type.startsWith('image/');
+}
+
+export function formatListMessage(message) {
+  const envelope = message.envelope || {};
+  const from = formatAddressList(envelope.from)[0] || { name: '', address: '' };
+  return {
+    uid: message.uid,
+    subject: envelope.subject || '',
+    from,
+    to: formatAddressList(envelope.to),
+    date: toIsoDate(message.internalDate || envelope.date),
+    seen: Boolean(message.flags?.has('\\Seen')),
+    flagged: Boolean(message.flags?.has('\\Flagged')),
+    hasAttachments: hasAttachmentParts(message.bodyStructure),
+    snippet: '',
+  };
+}
+
+function parseHeaderBlock(block) {
+  const headers = new Map();
+  let currentName = '';
+  for (const line of String(block || '').split(/\r?\n/)) {
+    if (!line) continue;
+    if (/^[ \t]/.test(line)) {
+      if (currentName) headers.set(currentName, `${headers.get(currentName)} ${line.trim()}`);
+      continue;
+    }
+    const index = line.indexOf(':');
+    if (index <= 0) continue;
+    currentName = line.slice(0, index).trim().toLowerCase();
+    headers.set(currentName, line.slice(index + 1).trim());
+  }
+  return headers;
+}
+
+/** 读取头部参数，如 Content-Type 中的 boundary 或 charset。 */
+function headerParameter(value, name) {
+  const match = String(value || '').match(new RegExp(`${name}\\s*=\\s*"?([^";]+)"?`, 'i'));
+  return match ? match[1].trim() : '';
+}
+
+function decodeTransferBody(content, headers) {
+  const encoding = (headers.get('content-transfer-encoding') || '').trim().toLowerCase();
+  const charset = headerParameter(headers.get('content-type'), 'charset').toLowerCase();
+  const toText = (buffer) => buffer.toString(!charset || /^utf-?8$/.test(charset) ? 'utf8' : 'latin1');
+
+  if (encoding === 'base64') {
+    // 前缀可能截断在编码中间：去掉非法字符与残缺的尾部 quartet 再解码。
+    const clean = String(content).replace(/[^a-z0-9+/=]/gi, '');
+    const trimmed = clean.replace(/=+$/, '');
+    const aligned = trimmed.slice(0, trimmed.length - (trimmed.length % 4));
+    return toText(Buffer.from(aligned, 'base64'));
+  }
+  if (encoding === 'quoted-printable') {
+    const decoded = String(content)
+      .replace(/=\r?\n/g, '')
+      .replace(/=([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(Number.parseInt(hex, 16)));
+    return toText(Buffer.from(decoded, 'latin1'));
+  }
+  return toText(Buffer.from(String(content), 'latin1'));
+}
+
+/** 按 MIME 分界拆分正文；前缀被截断时返回已出现的分片（最多 6 个）。 */
+function splitMimeParts(body, boundary) {
+  const marker = `--${boundary}`;
+  const parts = [];
+  let cursor = body.indexOf(marker);
+  while (cursor !== -1 && parts.length < 6) {
+    const lineEnd = body.indexOf('\n', cursor + marker.length);
+    if (lineEnd === -1) break;
+    const next = body.indexOf(marker, lineEnd + 1);
+    const end = next === -1 ? body.length : next;
+    parts.push(body.slice(lineEnd + 1, end));
+    cursor = next;
+  }
+  return parts;
+}
+
+function cleanSnippetText(value) {
+  let text = String(value || '')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/[\u200b-\u200d\ufeff\ufffd]/g, '');
+  // 少数纯文本分片里夹带 HTML 片段（可能被截断在标签中间），统一转成可读文本。
+  if (/<\/?[a-z][^>]*(>|$)/i.test(text)) {
+    text = htmlToPlainText(text);
+  }
+  return text
+    // 去掉纯文本正文里的自动链接尖括号与图片替代文本，避免摘要出现噪声。
+    .replace(/<https?:\/\/[^>]*>/gi, ' ')
+    .replace(/\[image:[^\]]*\]/gi, ' ')
+    // 截断处可能留下不完整的 quoted-printable 转义，如 “=8”。
+    .replace(/=[0-9a-f]{0,2}$/i, '')
+    .trim();
+}
+
+function extractEntityText(block, depth = 0) {
+  if (!block || depth > 4) return '';
+  const split = block.search(/\r?\n\r?\n/);
+  if (split === -1) return '';
+  const separator = /^\r?\n\r?\n/.exec(block.slice(split));
+  const headers = parseHeaderBlock(block.slice(0, split));
+  const content = block.slice(split + (separator ? separator[0].length : 2));
+  const contentType = headers.get('content-type') || 'text/plain';
+  const type = contentType.split(';')[0].trim().toLowerCase();
+
+  if (type.startsWith('multipart/')) {
+    const boundary = headerParameter(contentType, 'boundary');
+    if (!boundary) return '';
+    for (const part of splitMimeParts(content, boundary)) {
+      const text = extractEntityText(part, depth + 1);
+      if (text) return text;
+    }
+    return '';
+  }
+  if (!type.startsWith('text/')) return '';
+  const decoded = decodeTransferBody(content, headers);
+  return cleanSnippetText(type === 'text/html' ? htmlToPlainText(decoded) : decoded);
+}
+
+/**
+ * 从被截断的原始消息前缀中尽量提取正文文本。
+ * Gmail 等服务的头部很长，4096 字节往往还没到正文；这里兼容 multipart、
+ * base64、quoted-printable 与 text/html，作为摘要解析失败时的兜底。
+ */
+export function extractTextFromSourcePrefix(source) {
+  if (!source) return '';
+  const raw = Buffer.isBuffer(source) ? source.toString('latin1') : String(source);
+  const split = raw.search(/\r?\n\r?\n/);
+  if (split === -1) return '';
+  const separator = /^\r?\n\r?\n/.exec(raw.slice(split));
+  const headers = parseHeaderBlock(raw.slice(0, split));
+  const body = raw.slice(split + (separator ? separator[0].length : 2));
+  const contentType = headers.get('content-type') || 'text/plain';
+  const type = contentType.split(';')[0].trim().toLowerCase();
+
+  if (type.startsWith('multipart/')) {
+    const boundary = headerParameter(contentType, 'boundary');
+    if (!boundary) return '';
+    for (const part of splitMimeParts(body, boundary)) {
+      const text = extractEntityText(part);
+      if (text) return text;
+    }
+    return '';
+  }
+  if (!type.startsWith('text/')) return '';
+  const decoded = decodeTransferBody(body, headers);
+  return cleanSnippetText(type === 'text/html' ? htmlToPlainText(decoded) : decoded);
+}
+
+async function extractSnippet(source) {
+  if (!source || source.length === 0) return '';
+  // 达到抓取上限说明邮件被截断，直接用前缀解析，避免 mailparser 在残缺 MIME 上反复失败。
+  if (source.length >= SNIPPET_FETCH_BYTES) {
+    const prefixText = extractTextFromSourcePrefix(source);
+    if (prefixText) return makeSnippet(prefixText);
+  }
+  try {
+    const parsed = await simpleParser(source, {
+      keepCidLinks: true,
+      checksumAlgo: false,
+      skipTextToHtml: true,
+    });
+    const text = parsed.text || htmlToPlainText(parsed.html || '');
+    if (text.trim()) return makeSnippet(text);
+  } catch {
+    // 截断的多部分邮件无法被 mailparser 解析，走下面的前缀兜底。
+  }
+  return makeSnippet(extractTextFromSourcePrefix(source));
+}
+
+function sortByDateDesc(messages) {
+  return messages.sort((a, b) => {
+    const aTime = a.date ? new Date(a.date).getTime() : 0;
+    const bTime = b.date ? new Date(b.date).getTime() : 0;
+    if (aTime !== bTime) return bTime - aTime;
+    return b.uid - a.uid;
+  });
+}
+
+const FOLDER_STATUS_QUERY = { unseen: true, messages: true };
+
+function buildFolderEntry(entry) {
+  const status = entry.status && !entry.status.error ? entry.status : null;
+  return {
+    path: entry.path,
+    name: entry.name || entry.path,
+    specialUse: entry.specialUse || (entry.path === 'INBOX' ? '\\Inbox' : null),
+    unread: toCount(status?.unseen),
+    messages: toCount(status?.messages),
+  };
+}
+
+/** 列表未附带状态时（服务器不支持 LIST-STATUS）单独查询一次。 */
+async function ensureFolderStatus(client, entry) {
+  if (entry.status) return entry;
+  try {
+    entry.status = await client.status(entry.path, FOLDER_STATUS_QUERY);
+  } catch {
+    // 单个文件夹状态失败时不整体失败，未读数按 0 处理。
+  }
+  return entry;
+}
+
+/** 列出可选（非 \Noselect）文件夹及未读数/邮件数；优先用 LIST-STATUS 一次取回全部状态。 */
+export async function listImapFolders(account, options = {}) {
+  return withImapClient(
+    account,
+    async (client) => {
+      const entries = await client.list({ statusQuery: FOLDER_STATUS_QUERY });
+      const selected = [];
+      const seen = new Set();
+      for (const entry of entries || []) {
+        if (!entry?.path || seen.has(entry.path)) continue;
+        if (entry.flags?.has('\\Noselect')) continue;
+        seen.add(entry.path);
+        selected.push(entry);
+      }
+      if (!seen.has('INBOX')) {
+        selected.unshift({ path: 'INBOX', name: 'INBOX', specialUse: '\\Inbox' });
+      }
+      const ready = await Promise.all(selected.map((entry) => ensureFolderStatus(client, entry)));
+      return ready.map((entry) => buildFolderEntry(entry));
+    },
+    options,
+  );
+}
+
+async function fetchListMessagesByUid(client, uids) {
+  if (!uids.length) return [];
+  const raw = await client.fetchAll(
+    uids,
+    {
+      uid: true,
+      flags: true,
+      envelope: true,
+      internalDate: true,
+      bodyStructure: true,
+      source: { start: 0, maxLength: SNIPPET_FETCH_BYTES },
+    },
+    { uid: true },
+  );
+  const messages = raw.map(formatListMessage);
+  await Promise.all(
+    raw.map(async (message, index) => {
+      messages[index].snippet = await extractSnippet(message.source);
+    }),
+  );
+  return sortByDateDesc(messages);
+}
+
+/** 分页获取邮件列表；无搜索/筛选时用序号范围，搜索或筛选时用 UID 倒序分页。 */
+export async function listImapMessages(
+  account,
+  { folder, page, pageSize, search, unreadOnly, flaggedOnly },
+  options = {},
+) {
+  return withImapClient(
+    account,
+    async (client) => {
+      const lock = await client.getMailboxLock(folder, { readOnly: true });
+      try {
+        const term = String(search || '').trim();
+        const onlyUnread = Boolean(unreadOnly);
+        const onlyFlagged = Boolean(flaggedOnly);
+        if (term || onlyUnread || onlyFlagged) {
+          const results = await client.search(
+            buildSearchQuery(term, { unreadOnly: onlyUnread, flaggedOnly: onlyFlagged }),
+            { uid: true },
+          );
+          const uids = Array.isArray(results) ? [...results].sort((a, b) => b - a) : [];
+          const total = uids.length;
+          const start = (page - 1) * pageSize;
+          const pageUids = uids.slice(start, start + pageSize);
+          const messages = await fetchListMessagesByUid(client, pageUids);
+          return { messages, page, pageSize, hasMore: page * pageSize < total, total };
+        }
+
+        const total = toCount(client.mailbox?.exists);
+        const range = calculatePageRange({ page, pageSize, total });
+        if (range.empty) {
+          return { messages: [], page, pageSize, hasMore: false, total };
+        }
+
+        const raw = await client.fetchAll(
+          `${range.start}:${range.end}`,
+          {
+            uid: true,
+            flags: true,
+            envelope: true,
+            internalDate: true,
+            bodyStructure: true,
+            source: { start: 0, maxLength: SNIPPET_FETCH_BYTES },
+          },
+          { uid: false },
+        );
+        const messages = raw.map(formatListMessage);
+        await Promise.all(
+          raw.map(async (message, index) => {
+            messages[index].snippet = await extractSnippet(message.source);
+          }),
+        );
+        sortByDateDesc(messages);
+        return { messages, page, pageSize, hasMore: page * pageSize < total, total };
+      } finally {
+        lock.release();
+      }
+    },
+    options,
+  );
+}
+
+const MAX_INLINE_IMAGE_BYTES = 2 * 1024 * 1024;
+
+function normalizeContentId(value) {
+  let result = String(value || '').trim();
+  try {
+    result = decodeURIComponent(result);
+  } catch {
+    // 保留原值，交由后续匹配失败处理。
+  }
+  return result.replace(/^<|>$/g, '').trim();
+}
+
+/**
+ * 将 HTML 中以 cid: 引用的内嵌图片替换为 data URL，避免邮件正文出现裂图。
+ * 仅处理 2MB 以内的 image/* 附件，未知或过大的 cid 保持原样。
+ */
+export function inlineCidImages(html, attachments = []) {
+  if (typeof html !== 'string' || html === '' || !Array.isArray(attachments) || attachments.length === 0) {
+    return html;
+  }
+
+  const dataUrls = new Map();
+  for (const attachment of attachments) {
+    const contentId = normalizeContentId(attachment?.contentId).toLowerCase();
+    const contentType = String(attachment?.contentType || '');
+    const content = attachment?.content;
+    if (!contentId || !/^image\//i.test(contentType)) continue;
+    if (!Buffer.isBuffer(content) || content.length === 0 || content.length > MAX_INLINE_IMAGE_BYTES) continue;
+    dataUrls.set(contentId, `data:${contentType};base64,${content.toString('base64')}`);
+  }
+  if (dataUrls.size === 0) return html;
+
+  return html.replace(/cid:([^"'\s<>)]+)/gi, (original, encodedId) => {
+    const contentId = normalizeContentId(encodedId).toLowerCase();
+    return dataUrls.get(contentId) || original;
+  });
+}
+
+function attachmentMetadata(parsed) {
+  return (parsed.attachments || []).map((attachment, index) => ({
+    index,
+    filename: attachment.filename || `附件${index + 1}`,
+    size: Number.isFinite(attachment.size) ? attachment.size : attachment.content?.length || 0,
+    contentType: attachment.contentType || 'application/octet-stream',
+    inline: Boolean(attachment.contentId),
+  }));
+}
+
+/** 获取整封邮件详情，将未读邮件标记为已读，并用 security 层消毒 HTML。 */
+export async function fetchImapMessage(account, { folder, uid, allowRemoteImages = false }, options = {}) {
+  return withImapClient(
+    account,
+    async (client) => {
+      const lock = await client.getMailboxLock(folder);
+      try {
+        const raw = await client.fetchOne(String(uid), { uid: true, flags: true, source: true }, { uid: true });
+        if (!raw || !raw.source) throw new MailError(404, '邮件不存在或已被删除。');
+
+        const parsed = await simpleParser(raw.source, {
+          keepCidLinks: true,
+          skipTextToHtml: true,
+        });
+        let seen = Boolean(raw.flags?.has('\\Seen'));
+        const flagged = Boolean(raw.flags?.has('\\Flagged'));
+        if (!seen) {
+          try {
+            await client.messageFlagsAdd(String(uid), ['\\Seen'], { uid: true, silent: true });
+            seen = true;
+          } catch {
+            // 标记已读失败不阻止阅读正文。
+          }
+        }
+
+        const htmlWithInlineImages = inlineCidImages(parsed.html || '', parsed.attachments || []);
+        const sanitized = sanitizeMailHtml(htmlWithInlineImages, {
+          allowRemoteImages: Boolean(allowRemoteImages),
+        });
+        const text = parsed.text && parsed.text.trim() ? parsed.text : htmlToPlainText(parsed.html || '');
+        const fromList = formatAddressList(parsed.from);
+
+        return {
+          uid: raw.uid,
+          folder,
+          subject: parsed.subject || '',
+          from: fromList[0] || { name: '', address: '' },
+          to: formatAddressList(parsed.to),
+          cc: formatAddressList(parsed.cc),
+          date: toIsoDate(parsed.date || raw.internalDate),
+          seen,
+          flagged,
+          text,
+          html: sanitized.html,
+          attachments: attachmentMetadata(parsed),
+          blockedRemoteImages: sanitized.blockedRemoteImages,
+        };
+      } finally {
+        lock.release();
+      }
+    },
+    options,
+  );
+}
+
+/** 获取整封邮件的原始 RFC822 内容，用于下载 .eml 原文。 */
+export async function fetchImapRawMessage(account, { folder, uid }, options = {}) {
+  return withImapClient(
+    account,
+    async (client) => {
+      const lock = await client.getMailboxLock(folder, { readOnly: true });
+      try {
+        const raw = await client.fetchOne(
+          String(uid),
+          { uid: true, envelope: true, source: true },
+          { uid: true },
+        );
+        if (!raw || !raw.source) throw new MailError(404, '邮件不存在或已被删除。');
+        return { source: raw.source, subject: raw.envelope?.subject || '' };
+      } finally {
+        lock.release();
+      }
+    },
+    options,
+  );
+}
+
+/** 更新已读/星标标志位，并返回当前状态。 */
+export async function updateImapFlags(account, { folder, uid, seen, flagged }, options = {}) {
+  return withImapClient(
+    account,
+    async (client) => {
+      const lock = await client.getMailboxLock(folder);
+      try {
+        const add = [];
+        const remove = [];
+        if (typeof seen === 'boolean') (seen ? add : remove).push('\\Seen');
+        if (typeof flagged === 'boolean') (flagged ? add : remove).push('\\Flagged');
+        if (!add.length && !remove.length) throw new MailError(400, '请指定要修改的邮件状态。');
+
+        if (add.length) await client.messageFlagsAdd(String(uid), add, { uid: true, silent: true });
+        if (remove.length) await client.messageFlagsRemove(String(uid), remove, { uid: true, silent: true });
+
+        const current = await client.fetchOne(String(uid), { uid: true, flags: true }, { uid: true });
+        if (!current) throw new MailError(404, '邮件不存在或已被删除。');
+        return {
+          seen: Boolean(current.flags?.has('\\Seen')),
+          flagged: Boolean(current.flags?.has('\\Flagged')),
+        };
+      } finally {
+        lock.release();
+      }
+    },
+    options,
+  );
+}
+
+async function findTrashFolder(client) {
+  const folders = await client.list();
+  const special = (folders || []).find((entry) => isTrashSpecialUse(entry.specialUse));
+  if (special) return special.path;
+  const named = (folders || []).find(
+    (entry) => entry?.path && !entry.flags?.has('\\Noselect') && isTrashFolder(entry.path),
+  );
+  return named ? named.path : null;
+}
+
+/** 非废件箱移动到废件箱，废件箱或 permanent=true 时永久删除。 */
+export async function deleteImapMessage(account, { folder, uid, permanent = false }, options = {}) {
+  return withImapClient(
+    account,
+    async (client) => {
+      const lock = await client.getMailboxLock(folder);
+      try {
+        if (permanent || isTrashFolder(folder)) {
+          const deleted = await client.messageDelete(String(uid), { uid: true });
+          if (!deleted) throw new MailError(404, '邮件不存在或已被删除。');
+          return { deleted: true };
+        }
+
+        const trashPath = await findTrashFolder(client);
+        if (!trashPath) throw new MailError(400, '未找到废件箱。');
+        const moved = await client.messageMove(String(uid), trashPath, { uid: true });
+        if (!moved) throw new MailError(404, '邮件不存在或已被删除。');
+        // 返回废件箱中的新 UID，供前端「撤销删除」使用。
+        return { deleted: true, trash: trashPath, newUid: moved.uidMap?.get(Number(uid)) ?? null };
+      } finally {
+        lock.release();
+      }
+    },
+    options,
+  );
+}
+
+/** 将文件夹内所有邮件标记为已读。 */
+export async function markFolderRead(account, { folder } = {}, options = {}) {
+  return withImapClient(
+    account,
+    async (client) => {
+      const lock = await client.getMailboxLock(folder);
+      try {
+        await client.messageFlagsAdd('1:*', ['\\Seen'], { uid: false });
+        return { ok: true, folder };
+      } finally {
+        lock.release();
+      }
+    },
+    options,
+  );
+}
+
+/** 将邮件移动到指定文件夹。 */
+export async function moveImapMessage(account, { folder, uid, target }, options = {}) {
+  const destination = String(target || '').trim();
+  if (!destination) throw new MailError(400, '请选择目标文件夹。');
+  return withImapClient(
+    account,
+    async (client) => {
+      const folders = await client.list();
+      if (!folders.some((entry) => entry?.path === destination)) {
+        throw new MailError(404, '目标文件夹不存在。');
+      }
+      const lock = await client.getMailboxLock(folder);
+      try {
+        const moved = await client.messageMove(String(uid), destination, { uid: true });
+        if (!moved) throw new MailError(404, '邮件不存在或已被移动。');
+        return { moved: true, folder: destination, newUid: moved.uidMap?.get(Number(uid)) ?? null };
+      } finally {
+        lock.release();
+      }
+    },
+    options,
+  );
+}
+
+/** 批量修改多封邮件的已读/星标状态。 */
+export async function updateImapFlagsBatch(account, { folder, uids, seen, flagged }, options = {}) {
+  return withImapClient(
+    account,
+    async (client) => {
+      const lock = await client.getMailboxLock(folder);
+      try {
+        const add = [];
+        const remove = [];
+        if (typeof seen === 'boolean') (seen ? add : remove).push('\\Seen');
+        if (typeof flagged === 'boolean') (flagged ? add : remove).push('\\Flagged');
+        if (!add.length && !remove.length) throw new MailError(400, '请指定要修改的邮件状态。');
+
+        const sequence = uids.join(',');
+        if (add.length) await client.messageFlagsAdd(sequence, add, { uid: true, silent: true });
+        if (remove.length) await client.messageFlagsRemove(sequence, remove, { uid: true, silent: true });
+        return { updated: uids.length };
+      } finally {
+        lock.release();
+      }
+    },
+    options,
+  );
+}
+
+/** 批量删除多封邮件；非废件箱默认移入废件箱。 */
+export async function deleteImapMessages(account, { folder, uids, permanent = false }, options = {}) {
+  return withImapClient(
+    account,
+    async (client) => {
+      const lock = await client.getMailboxLock(folder);
+      try {
+        const sequence = uids.join(',');
+        if (permanent || isTrashFolder(folder)) {
+          const deleted = await client.messageDelete(sequence, { uid: true });
+          if (!deleted) throw new MailError(404, '邮件不存在或已被删除。');
+          return { deleted: true, count: uids.length };
+        }
+
+        const trashPath = await findTrashFolder(client);
+        if (!trashPath) throw new MailError(400, '未找到废件箱。');
+        const moved = await client.messageMove(sequence, trashPath, { uid: true });
+        if (!moved) throw new MailError(404, '邮件不存在或已被删除。');
+        // items 记录每封邮件在废件箱中的新 UID，供前端「撤销删除」使用。
+        return {
+          deleted: true,
+          count: uids.length,
+          trash: trashPath,
+          items: uids.map((uid) => ({ uid, newUid: moved.uidMap?.get(Number(uid)) ?? null })),
+        };
+      } finally {
+        lock.release();
+      }
+    },
+    options,
+  );
+}
+
+/** 批量移动多封邮件到指定文件夹。 */
+export async function moveImapMessages(account, { folder, uids, target }, options = {}) {
+  const destination = String(target || '').trim();
+  if (!destination) throw new MailError(400, '请选择目标文件夹。');
+  return withImapClient(
+    account,
+    async (client) => {
+      const folders = await client.list();
+      if (!folders.some((entry) => entry?.path === destination)) {
+        throw new MailError(404, '目标文件夹不存在。');
+      }
+      const lock = await client.getMailboxLock(folder);
+      try {
+        const moved = await client.messageMove(uids.join(','), destination, { uid: true });
+        if (!moved) throw new MailError(404, '邮件不存在或已被移动。');
+        return {
+          moved: true,
+          count: uids.length,
+          folder: destination,
+          items: uids.map((uid) => ({ uid, newUid: moved.uidMap?.get(Number(uid)) ?? null })),
+        };
+      } finally {
+        lock.release();
+      }
+    },
+    options,
+  );
+}
+
+/** 根据附件序号重新拉取整封邮件并返回附件内容。 */
+export async function downloadImapAttachment(account, { folder, uid, index }, options = {}) {
+  return withImapClient(
+    account,
+    async (client) => {
+      const lock = await client.getMailboxLock(folder, { readOnly: true });
+      try {
+        const raw = await client.fetchOne(String(uid), { uid: true, source: true }, { uid: true });
+        if (!raw || !raw.source) throw new MailError(404, '邮件不存在或已被删除。');
+        const parsed = await simpleParser(raw.source, { keepCidLinks: true, checksumAlgo: false });
+        const attachment = parsed.attachments?.[index];
+        if (!attachment) throw new MailError(400, '附件不存在。');
+        return {
+          filename: attachment.filename || `附件${index + 1}`,
+          contentType: attachment.contentType || 'application/octet-stream',
+          content: attachment.content,
+        };
+      } finally {
+        lock.release();
+      }
+    },
+    options,
+  );
+}

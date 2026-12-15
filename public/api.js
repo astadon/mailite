@@ -1,0 +1,227 @@
+/**
+ * 与本地 Mailite 服务通信的轻量封装。
+ * - 首次需要写操作时读取一次 /api/session 的 csrfToken
+ * - 所有 POST / DELETE 自动携带 X-CSRF-Token
+ * - 服务重启导致令牌失效时自动重新获取并重试一次
+ */
+
+let csrfToken = '';
+let sessionPromise = null;
+
+export class ApiError extends Error {
+  constructor(message, status = 0) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+async function fetchSession(force = false) {
+  if (force) {
+    csrfToken = '';
+    sessionPromise = null;
+  }
+  if (csrfToken) return csrfToken;
+  if (!sessionPromise) {
+    sessionPromise = fetch('/api/session', { headers: { Accept: 'application/json' } })
+      .then(async (response) => {
+        if (!response.ok) {
+          throw new ApiError('无法获取安全令牌，请刷新页面后重试。', response.status);
+        }
+        const data = await response.json();
+        csrfToken = typeof data?.csrfToken === 'string' ? data.csrfToken : '';
+        if (!csrfToken) throw new ApiError('安全令牌缺失，请刷新页面后重试。', 500);
+        return csrfToken;
+      })
+      .finally(() => {
+        sessionPromise = null;
+      });
+  }
+  return sessionPromise;
+}
+
+/** 预热会话令牌；失败不抛出，等待后续请求再提示。 */
+export async function initSession() {
+  try {
+    await fetchSession();
+  } catch {
+    // 服务未就绪时由具体请求给出中文错误。
+  }
+}
+
+export async function request(path, { method = 'GET', body, retry = true } = {}) {
+  const headers = { Accept: 'application/json' };
+  let payload;
+
+  if (body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    payload = JSON.stringify(body);
+  }
+
+  const isWrite = method !== 'GET' && method !== 'HEAD';
+  if (isWrite) {
+    headers['X-CSRF-Token'] = await fetchSession();
+  }
+
+  let response;
+  try {
+    response = await fetch(path, { method, headers, body: payload });
+  } catch {
+    throw new ApiError('无法连接本地服务，请确认 Mailite 仍在运行。', 0);
+  }
+
+  const contentType = response.headers.get('content-type') || '';
+  let data = null;
+  if (contentType.includes('application/json')) {
+    try {
+      data = await response.json();
+    } catch {
+      data = null;
+    }
+  }
+
+  if (!response.ok) {
+    const message =
+      data && typeof data.error === 'string' && data.error
+        ? data.error
+        : `请求失败（HTTP ${response.status}），请稍后重试。`;
+
+    if (isWrite && retry && response.status === 403 && /CSRF/i.test(message)) {
+      await fetchSession(true);
+      return request(path, { method, body, retry: false });
+    }
+
+    throw new ApiError(message, response.status);
+  }
+
+  return data;
+}
+
+export const api = {
+  /** 全局偏好设置（新邮件系统通知开关等） */
+  getPreferences: () => request('/api/preferences'),
+
+  /** 更新全局偏好设置 */
+  updatePreferences: (preferences) => request('/api/preferences', { method: 'PUT', body: preferences }),
+
+  /** 发送桌面系统通知（由本地服务调用系统通知通道） */
+  sendNotification: (payload) => request('/api/notifications', { method: 'POST', body: payload }),
+
+  /** 账户列表 */
+  listAccounts: () => request('/api/accounts'),
+
+  /** 新增账户（服务端会先验证 IMAP/SMTP 连接） */
+  addAccount: (account) => request('/api/accounts', { method: 'POST', body: account }),
+
+  /** 更新账户（显示名称 / 凭据 / 自定义服务器配置） */
+  updateAccount: (id, payload) =>
+    request(`/api/accounts/${encodeURIComponent(id)}`, { method: 'PUT', body: payload }),
+
+  /** 重新测试账户连接 */
+  testAccount: (id) => request(`/api/accounts/${encodeURIComponent(id)}/test`, { method: 'POST' }),
+
+  /** 删除账户 */
+  deleteAccount: (id) => request(`/api/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  /** 文件夹列表 */
+  listFolders: (id) => request(`/api/accounts/${encodeURIComponent(id)}/folders`),
+
+  /** 邮件列表（unreadOnly 只看未读，flaggedOnly 只看星标） */
+  listMessages: (id, { folder, page, pageSize, search, unreadOnly = false, flaggedOnly = false }) => {
+    const query = new URLSearchParams();
+    query.set('folder', folder);
+    query.set('page', String(page));
+    query.set('pageSize', String(pageSize));
+    if (search) query.set('search', search);
+    if (unreadOnly) query.set('unreadOnly', '1');
+    if (flaggedOnly) query.set('flaggedOnly', '1');
+    return request(`/api/accounts/${encodeURIComponent(id)}/messages?${query.toString()}`);
+  },
+
+  /** 邮件详情（allowRemoteImages 为真时放行远程图片） */
+  getMessage: (id, { folder, uid, allowRemoteImages = false }) => {
+    const query = new URLSearchParams();
+    query.set('folder', folder);
+    if (allowRemoteImages) query.set('allowRemoteImages', '1');
+    return request(
+      `/api/accounts/${encodeURIComponent(id)}/messages/${encodeURIComponent(uid)}?${query.toString()}`,
+    );
+  },
+
+  /** 修改已读 / 星标状态 */
+  setFlags: (id, { folder, uid, seen, flagged }) => {
+    const body = { folder, uid };
+    if (typeof seen === 'boolean') body.seen = seen;
+    if (typeof flagged === 'boolean') body.flagged = flagged;
+    return request(`/api/accounts/${encodeURIComponent(id)}/messages/${encodeURIComponent(uid)}/flags`, {
+      method: 'POST',
+      body,
+    });
+  },
+
+  /** 删除邮件（permanent 为真时永久删除） */
+  deleteMessage: (id, { folder, uid, permanent = false }) =>
+    request(`/api/accounts/${encodeURIComponent(id)}/messages/${encodeURIComponent(uid)}/delete`, {
+      method: 'POST',
+      body: { folder, uid, permanent },
+    }),
+
+  /** 批量修改已读 / 星标状态 */
+  batchSetFlags: (id, { folder, uids, seen, flagged }) => {
+    const body = { folder, uids };
+    if (typeof seen === 'boolean') body.seen = seen;
+    if (typeof flagged === 'boolean') body.flagged = flagged;
+    return request(`/api/accounts/${encodeURIComponent(id)}/messages/batch/flags`, {
+      method: 'POST',
+      body,
+    });
+  },
+
+  /** 批量删除邮件（permanent 为真时永久删除） */
+  batchDeleteMessages: (id, { folder, uids, permanent = false }) =>
+    request(`/api/accounts/${encodeURIComponent(id)}/messages/batch/delete`, {
+      method: 'POST',
+      body: { folder, uids, permanent },
+    }),
+
+  /** 批量移动邮件到指定文件夹 */
+  batchMoveMessages: (id, { folder, uids, target }) =>
+    request(`/api/accounts/${encodeURIComponent(id)}/messages/batch/move`, {
+      method: 'POST',
+      body: { folder, uids, target },
+    }),
+
+  /** 将文件夹内全部邮件标记为已读 */
+  markFolderRead: (id, folder) =>
+    request(`/api/accounts/${encodeURIComponent(id)}/folders/read`, {
+      method: 'POST',
+      body: { folder },
+    }),
+
+  /** 移动邮件到指定文件夹 */
+  moveMessage: (id, { folder, uid, target }) =>
+    request(`/api/accounts/${encodeURIComponent(id)}/messages/${encodeURIComponent(uid)}/move`, {
+      method: 'POST',
+      body: { folder, uid, target },
+    }),
+
+  /** 发送邮件 */
+  sendMessage: (id, payload) =>
+    request(`/api/accounts/${encodeURIComponent(id)}/send`, { method: 'POST', body: payload }),
+};
+
+/** 附件下载地址（GET，无需 CSRF）。 */
+export function attachmentUrl(accountId, { folder, uid, index }) {
+  const query = new URLSearchParams();
+  query.set('folder', folder);
+  return `/api/accounts/${encodeURIComponent(accountId)}/messages/${encodeURIComponent(uid)}/attachments/${encodeURIComponent(
+    index,
+  )}?${query.toString()}`;
+}
+
+/** 邮件原文（.eml）下载地址（GET，无需 CSRF）。 */
+export function rawMessageUrl(accountId, { folder, uid }) {
+  const query = new URLSearchParams();
+  query.set('folder', folder);
+  return `/api/accounts/${encodeURIComponent(accountId)}/messages/${encodeURIComponent(uid)}/raw?${query.toString()}`;
+}
