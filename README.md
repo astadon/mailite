@@ -256,3 +256,9 @@ Tauri 目前主要承担桌面窗口与本地服务进程管理，配置加密�
 | `public/` | 三栏界面、样式与浏览器端 API 封装（原生 HTML/CSS/ES Modules）。 |
 | `src-tauri/` | Tauri 2 桌面端工程（Rust 后端迁移中）。 |
 | `test/` | 启动参数、配置加密、服务商、HTTP API 与安全相关测试。 |
+
+### 提交前隐私检查
+
+首次克隆后，在仓库根目录执行 `git config --local core.hooksPath .githooks` 启用检查。用 `git config --local user.email` 配置 GitHub 邮箱设置中提供的 noreply 地址。运行 `git hook run pre-commit` 可以单独检查暂存区。
+
+检查会阻止使用非匿名 Git 邮箱提交，检查敏感文件名及暂存文本新增行中的邮箱、常见令牌、私钥、密码和个人目录路径。提示只报告位置与类别。规则不覆盖图片内容、二进制文件内容、提交说明或所有凭据格式，提交前仍需人工核对。
