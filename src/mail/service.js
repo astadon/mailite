@@ -212,7 +212,7 @@ export class MailService {
   #mapSmtpError(error, account) {
     if (error instanceof MailError) return error;
     if (isTimeoutError(error)) {
-      return new MailError(502, '邮件发送超时，请检查网络后重试。');
+      return new MailError(502, '邮件发送超时，请先确认投递情况再决定是否重试。');
     }
     if (isAuthError(error)) {
       return new MailError(400, 'SMTP 认证失败：邮箱账号或授权码不正确，请重新添加账户。');
@@ -225,25 +225,31 @@ export class MailService {
     return new MailError(502, '邮件发送失败，请稍后重试。');
   }
 
-  async listFolders(accountId) {
+  async listFolders(accountId, { inboxOnly = false } = {}) {
     const account = this.#requireAccount(accountId);
     try {
-      return await this.#imap.listFolders(account, { timeoutMs: this.#mailTimeoutMs });
+      return await this.#imap.listFolders(account, { timeoutMs: this.#mailTimeoutMs, inboxOnly });
     } catch (error) {
       throw this.#mapImapError(error, '获取文件夹', account);
     }
   }
 
-  async listMessages(accountId, { folder, page, pageSize, search, unreadOnly, flaggedOnly } = {}) {
+  async listMessages(accountId, { folder, page, pageSize, search, unreadOnly, flaggedOnly, filters, sync } = {}) {
     const account = this.#requireAccount(accountId);
     const normalized = {
       folder: normalizeFolder(folder),
       page: normalizeInteger(page, 1, '页码'),
       pageSize: normalizeInteger(pageSize, DEFAULT_PAGE_SIZE, '每页数量'),
+      ...(filters ? { filters } : {}),
       search: typeof search === 'string' ? search.trim() : '',
       unreadOnly: unreadOnly === true,
       flaggedOnly: flaggedOnly === true,
     };
+    if (sync) {
+      normalized.sync = { validity: String(sync.validity || '') };
+      if (sync.known) normalized.sync.known = normalizeUidList(sync.known);
+      if (sync.previews) normalized.sync.previews = normalizeUidList(sync.previews);
+    }
     if (normalized.page < 1) throw new MailError(400, '页码必须大于 0。');
     if (normalized.pageSize < 1 || normalized.pageSize > MAX_PAGE_SIZE) {
       throw new MailError(400, `每页数量必须在 1-${MAX_PAGE_SIZE} 之间。`);

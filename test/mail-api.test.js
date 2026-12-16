@@ -801,3 +801,47 @@ test('MailService 批量操作校验 UID 列表并调用注入实现', async () 
 });
 
 
+
+test('高级搜索组合地址、主题、未读和含结束日的收件区间，拒绝错误日期', async (t) => {
+  const fake = createFakeMailService();
+  const { instance } = await startServer(t, { mailService: fake });
+  const account = await createAccount(instance);
+  const url = instance.url + '/api/accounts/' + account.id + '/messages?';
+  const result = await fetch(url + 'from=alice&to=bob&subject=demo&since=2024-02-29&until=2024-02-29&unreadOnly=1');
+  assert.equal(result.status, 200);
+  assert.deepEqual(buildSearchQuery('', fake.calls.listMessages[0].options), {
+    from: 'alice', to: 'bob', subject: 'demo', seen: false,
+    since: new Date('2024-02-29'), before: new Date('2024-03-01'),
+  });
+  for (const invalid of ['since=2025-02-29', 'until=invalid', 'since=2026-01-02&until=2026-01-01']) {
+    assert.equal((await fetch(url + invalid)).status, 400);
+  }
+  assert.equal(fake.calls.listMessages.length, 1);
+});
+
+test('快速列表、摘要和收件箱状态请求只传递指定 UID 和选项', async t => {
+  const fake = createFakeMailService();
+  const { instance } = await startServer(t, { mailService: fake });
+  const account = await createAccount(instance);
+  const base = instance.url + '/api/accounts/' + account.id;
+  const seen = [];
+  fake.listFolders = async (_, options) => {
+    seen.push(options.inboxOnly);
+    return [];
+  };
+  await fetch(base + '/folders?inboxOnly=1');
+  await fetch(base + '/folders');
+  assert.deepEqual(seen, [true, false]);
+  const queries = ['known=3,5', 'previews=7'];
+  const normalized = [];
+  const service = new MailService({
+    configStore: { getAccountWithSecret: () => account },
+    imap: { listMessages: async (_, options) => normalized.push(options.sync) },
+  });
+  for (const query of queries) {
+    await fetch(base + '/messages?fast=1&validity=99&' + query);
+    await service.listMessages(account.id, fake.calls.listMessages.at(-1).options);
+  }
+  assert.deepEqual(normalized, [{ validity: '99', known: [3, 5] }, { validity: '99', previews: [7] }]);
+  await assert.rejects(service.listMessages(account.id, { sync: { previews: ['1:*'] } }), /UID/);
+});

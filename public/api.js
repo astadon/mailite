@@ -49,7 +49,7 @@ export async function initSession() {
   }
 }
 
-export async function request(path, { method = 'GET', body, retry = true } = {}) {
+export async function request(path, { method = 'GET', body, signal, retry = true } = {}) {
   const headers = { Accept: 'application/json' };
   let payload;
 
@@ -65,7 +65,7 @@ export async function request(path, { method = 'GET', body, retry = true } = {})
 
   let response;
   try {
-    response = await fetch(path, { method, headers, body: payload });
+    response = await fetch(path, { method, headers, signal, body: payload });
   } catch {
     throw new ApiError('无法连接本地服务，请确认 Mailite 仍在运行。', 0);
   }
@@ -124,18 +124,28 @@ export const api = {
   deleteAccount: (id) => request(`/api/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   /** 文件夹列表 */
-  listFolders: (id) => request(`/api/accounts/${encodeURIComponent(id)}/folders`),
+  listFolders: (id, inboxOnly = false) =>
+    request(`/api/accounts/${encodeURIComponent(id)}/folders${inboxOnly ? '?inboxOnly=1' : ''}`),
 
   /** 邮件列表（unreadOnly 只看未读，flaggedOnly 只看星标） */
-  listMessages: (id, { folder, page, pageSize, search, unreadOnly = false, flaggedOnly = false }) => {
+  listMessages: (id, { folder, page, pageSize, search, signal, filters, sync, unreadOnly = false, flaggedOnly = false }) => {
     const query = new URLSearchParams();
     query.set('folder', folder);
     query.set('page', String(page));
     query.set('pageSize', String(pageSize));
+    if (sync) {
+      query.set('fast', '1');
+      if (sync.validity) query.set('validity', sync.validity);
+      if (sync.known?.length) query.set('known', sync.known.join(','));
+      if (sync.previews?.length) query.set('previews', sync.previews.join(','));
+    }
+    for (const key of ['from', 'to', 'subject', 'since', 'until']) {
+      if (filters?.[key]) query.set(key, filters[key]);
+    }
     if (search) query.set('search', search);
     if (unreadOnly) query.set('unreadOnly', '1');
     if (flaggedOnly) query.set('flaggedOnly', '1');
-    return request(`/api/accounts/${encodeURIComponent(id)}/messages?${query.toString()}`);
+    return request(`/api/accounts/${encodeURIComponent(id)}/messages?${query.toString()}`, { signal });
   },
 
   /** 邮件详情（allowRemoteImages 为真时放行远程图片） */

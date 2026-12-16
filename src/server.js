@@ -3,6 +3,8 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import packageInfo from '../package.json' with { type: 'json' };
+import { searchFilters } from './mail/search.js';
 import { ConfigStore } from './config.js';
 import { createMailService } from './mail/service.js';
 import { sendNativeNotification } from './notifications.js';
@@ -132,7 +134,7 @@ export async function createServer({
       if (method !== 'GET') throw new HttpError(405, '不支持的请求方法。');
       const id = decodeId(foldersMatch[1]);
       requireAccount(id);
-      const folders = await callService(() => service.listFolders(id));
+      const folders = await callService(() => service.listFolders(id, { inboxOnly: requestUrl.searchParams.get('inboxOnly') === '1' }));
       return sendJson(res, 200, { folders });
     }
 
@@ -149,8 +151,17 @@ export async function createServer({
       const search = requestUrl.searchParams.get('search') || '';
       const unreadOnly = requestUrl.searchParams.get('unreadOnly') === '1';
       const flaggedOnly = requestUrl.searchParams.get('flaggedOnly') === '1';
+      const params = requestUrl.searchParams;
+      const sync = params.get('fast') === '1' ? {
+        validity: params.get('validity') || '',
+        known: params.get('known')?.split(','),
+        previews: params.get('previews')?.split(','),
+      } : null;
       const result = await callService(() =>
-        service.listMessages(id, { folder, page, pageSize, search, unreadOnly, flaggedOnly }),
+        service.listMessages(id, {
+          folder, page, pageSize, search, unreadOnly, flaggedOnly,
+          ...searchFilters(params), ...(sync ? { sync } : {}),
+        }),
       );
       return sendJson(res, 200, result);
     }
@@ -411,7 +422,7 @@ export async function createServer({
     const method = req.method || 'GET';
 
     if (pathname === '/api/health' && method === 'GET') {
-      return sendJson(res, 200, { ok: true, name: 'mailite', version: '0.1.0' });
+      return sendJson(res, 200, { ok: true, name: 'mailite', version: packageInfo.version });
     }
     if (pathname === '/api/session' && method === 'GET') {
       return sendJson(res, 200, { csrfToken });

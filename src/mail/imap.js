@@ -37,7 +37,7 @@ function accountCredentials(account, timeoutMs) {
   };
 }
 
-/** 同一账户复用一条 IMAP 连接，避免每次操作都重新 TCP/TLS 握手与登录。 */
+/** 同一账户按用途复用 IMAP 连接，避免每次操作都重新 TCP/TLS 握手与登录。 */
 const imapPool = new Map();
 
 function connectionKey(account) {
@@ -119,8 +119,8 @@ function createPoolEntry(account, timeoutMs, key) {
   return entry;
 }
 
-async function acquirePoolEntry(account, timeoutMs) {
-  const key = connectionKey(account);
+async function acquirePoolEntry(account, timeoutMs, channel) {
+  const key = connectionKey(account) + '|' + channel;
   let entry = imapPool.get(key);
   if (entry && entry.state === 'open' && !entry.client.usable) {
     closePoolEntry(entry);
@@ -147,8 +147,8 @@ function releasePoolEntry(entry) {
 }
 
 /** 同一条连接允许并发命令，邮箱锁由 ImapFlow 内部排队协调；空闲 5 分钟后自动登出释放。 */
-async function withImapClient(account, fn, { timeoutMs = IMAP_TIMEOUT_MS } = {}) {
-  const entry = await acquirePoolEntry(account, timeoutMs);
+async function withImapClient(account, fn, { timeoutMs = IMAP_TIMEOUT_MS, channel = 'mail' } = {}) {
+  const entry = await acquirePoolEntry(account, timeoutMs, channel);
   try {
     return await fn(entry.client);
   } finally {
@@ -235,9 +235,9 @@ export function makeSnippet(text, maxLength = SNIPPET_MAX_LENGTH) {
 }
 
 /** 搜索主题、发件人或收件人；可按未读（unreadOnly）与星标（flaggedOnly）筛选。中文会由 ImapFlow 以 UTF-8 literal 发送。 */
-export function buildSearchQuery(term, { unreadOnly = false, flaggedOnly = false } = {}) {
+export function buildSearchQuery(term, { unreadOnly = false, flaggedOnly = false, filters } = {}) {
   const value = String(term || '').trim();
-  const query = {};
+  const query = { ...filters };
   if (value) query.or = [{ subject: value }, { from: value }, { to: value }];
   if (unreadOnly) query.seen = false;
   if (flaggedOnly) query.flagged = true;
@@ -504,6 +504,10 @@ export async function listImapFolders(account, options = {}) {
   return withImapClient(
     account,
     async (client) => {
+      if (options.inboxOnly) {
+        const status = await client.status('INBOX', FOLDER_STATUS_QUERY);
+        return [buildFolderEntry({ path: 'INBOX', name: 'INBOX', status })];
+      }
       const entries = await client.list({ statusQuery: FOLDER_STATUS_QUERY });
       const selected = [];
       const seen = new Set();
@@ -519,7 +523,8 @@ export async function listImapFolders(account, options = {}) {
       const ready = await Promise.all(selected.map((entry) => ensureFolderStatus(client, entry)));
       return ready.map((entry) => buildFolderEntry(entry));
     },
-    options,
+    // Gmail 标签较多时逐个 STATUS 会阻塞读信，目录使用独立的可复用连接。
+    account.provider === 'gmail' && !options.inboxOnly ? { ...options, channel: 'folders' } : options,
   );
 }
 
@@ -546,10 +551,28 @@ async function fetchListMessagesByUid(client, uids) {
   return sortByDateDesc(messages);
 }
 
+// 普通首页只取邮件头。UIDVALIDITY 一致时，已缓存邮件仅同步可变标志。
+export async function fetchFirstPage(client, range, { known = [], validity } = {}) {
+  const current = String(client.mailbox.uidValidity || '');
+  const reusable = new Set(current && current === validity ? known : []);
+  const headers = { uid: true, flags: true, envelope: true, internalDate: true, bodyStructure: true };
+  const raw = await client.fetchAll(
+    `${range.start}:${range.end}`, reusable.size ? { uid: true, flags: true } : headers, { uid: false },
+  );
+  if (!reusable.size) return sortByDateDesc(raw.map(formatListMessage));
+  const missing = raw.filter(m => !reusable.has(m.uid)).map(m => m.uid);
+  const added = missing.length ? await client.fetchAll(missing, headers, { uid: true }) : [];
+  const byUid = new Map(added.map(m => [m.uid, formatListMessage(m)]));
+  return raw.map(m => reusable.has(m.uid) ? {
+    uid: m.uid, unchanged: true,
+    seen: Boolean(m.flags?.has('\\Seen')), flagged: Boolean(m.flags?.has('\\Flagged')),
+  } : byUid.get(m.uid)).filter(Boolean);
+}
+
 /** 分页获取邮件列表；无搜索/筛选时用序号范围，搜索或筛选时用 UID 倒序分页。 */
 export async function listImapMessages(
   account,
-  { folder, page, pageSize, search, unreadOnly, flaggedOnly },
+  { folder, page, pageSize, search, unreadOnly, flaggedOnly, filters, sync },
   options = {},
 ) {
   return withImapClient(
@@ -557,12 +580,23 @@ export async function listImapMessages(
     async (client) => {
       const lock = await client.getMailboxLock(folder, { readOnly: true });
       try {
+        const validity = String(client.mailbox?.uidValidity || '');
+        if (sync?.previews) {
+          if (sync.validity !== validity) return { previews: [] };
+          const raw = await client.fetchAll(sync.previews, {
+            uid: true, source: { start: 0, maxLength: SNIPPET_FETCH_BYTES },
+          }, { uid: true });
+          const previews = await Promise.all(raw.map(async m => ({
+            uid: m.uid, snippet: await extractSnippet(m.source),
+          })));
+          return { previews };
+        }
         const term = String(search || '').trim();
         const onlyUnread = Boolean(unreadOnly);
         const onlyFlagged = Boolean(flaggedOnly);
-        if (term || onlyUnread || onlyFlagged) {
+        if (term || onlyUnread || onlyFlagged || filters) {
           const results = await client.search(
-            buildSearchQuery(term, { unreadOnly: onlyUnread, flaggedOnly: onlyFlagged }),
+            buildSearchQuery(term, { unreadOnly: onlyUnread, flaggedOnly: onlyFlagged, filters }),
             { uid: true },
           );
           const uids = Array.isArray(results) ? [...results].sort((a, b) => b - a) : [];
@@ -579,6 +613,10 @@ export async function listImapMessages(
           return { messages: [], page, pageSize, hasMore: false, total };
         }
 
+        if (sync && page === 1) {
+          const messages = await fetchFirstPage(client, range, sync);
+          return { messages, page, pageSize, validity, hasMore: pageSize < total, total };
+        }
         const raw = await client.fetchAll(
           `${range.start}:${range.end}`,
           {

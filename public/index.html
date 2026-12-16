@@ -8,13 +8,31 @@
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
+    <template id="inbox-search">
+      <form class="inbox-search">
+        <div class="field"><label>主题<input name="subject" maxlength="256" /></label></div>
+        <div class="field"><label>发件人<input name="from" maxlength="256" /></label></div>
+        <div class="field"><label>收件人<input name="to" maxlength="256" /></label></div>
+        <div class="field"><label>收件日期从<input name="since" type="date" /></label></div>
+        <div class="field"><label>至（含当天）<input name="until" type="date" /></label></div>
+        <div class="mail-tools">
+          <label><input type="checkbox" name="unreadOnly" />未读</label>
+          <label><input type="checkbox" name="flaggedOnly" />星标</label>
+          <label><input type="checkbox" name="attachments" />有附件</label>
+          <button type="submit" class="btn primary small">搜索</button>
+        </div>
+      </form>
+      <p class="field-hint" role="status"></p>
+      <div class="inbox-results"></div>
+      <button type="button" class="btn ghost small" hidden>加载更多</button>
+    </template>
     <div class="app" id="app">
       <header class="topbar">
         <button class="icon-btn sidebar-toggle" id="sidebar-toggle" type="button" aria-label="打开账户与文件夹">
-          ☰
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h18M3 12h18M3 19h18"/></svg>
         </button>
         <div class="brand">
-          <span class="brand-mark" aria-hidden="true">✉</span>
+          <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5h14q2 0 2 2v10q0 2-2 2H5q-2 0-2-2V7q0-2 2-2ZM3 7l9 6 9-6"/></svg></span>
           <span class="brand-name">轻邮</span>
           <span class="brand-sub">Mailite</span>
         </div>
@@ -24,10 +42,11 @@
               id="search-input"
               class="search-input"
               type="search"
-              placeholder="搜索主题、发件人或收件人"
+              placeholder="搜索主题、发件人或收件人…"
               aria-label="搜索当前文件夹的邮件"
               autocomplete="off"
             />
+            <kbd aria-hidden="true">/</kbd>
             <button
               class="search-clear"
               id="search-clear"
@@ -36,11 +55,11 @@
               aria-label="清除搜索"
               title="清除搜索"
               hidden
-            >✕</button>
+            ><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
           </div>
         </div>
         <div class="topbar-actions">
-          <button class="btn ghost" id="refresh-btn" type="button" aria-label="刷新邮件列表">⟳ 刷新</button>
+          <button class="btn ghost" id="refresh-btn" type="button" aria-label="刷新邮件列表" title="刷新邮件列表"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 10a8 8 0 1 0-.5 5M20 4v6h-6"/></svg></button>
           <button
             class="btn ghost notify-btn"
             id="notify-btn"
@@ -63,8 +82,8 @@
             data-action="open-shortcuts-help"
             aria-label="打开键盘快捷键帮助"
             title="键盘快捷键（?）"
-          >?</button>
-          <button class="btn primary" id="compose-btn" type="button" aria-label="写新邮件">✎ 写信</button>
+          ><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2.4M12 16.5h.01"/></svg></button>
+          <button class="btn primary" id="compose-btn" type="button" aria-label="写新邮件"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l4 4M4 20l4.5-1L21 6.5a1.4 1.4 0 0 0 0-2l-1.5-1.5a1.4 1.4 0 0 0-2 0L5 15.5 4 20ZM12 20h9"/></svg>写信</button>
         </div>
       </header>
 
@@ -75,7 +94,7 @@
           <section class="sidebar-section">
             <div class="section-head">
               <h2>账户</h2>
-              <button class="mini-btn" type="button" data-action="open-add-account" aria-label="添加账户">＋ 添加</button>
+              <button class="mini-btn" type="button" data-action="open-add-account" aria-label="添加账户"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>添加</button>
             </div>
             <ul class="account-list" id="account-list"></ul>
           </section>
@@ -100,12 +119,12 @@
               />
               <div class="list-heading-main">
                 <h2 id="folder-title">收件箱</h2>
+                <span class="list-meta" id="list-meta"></span>
                 <div class="list-account" id="list-account" hidden>
                   <span class="list-account-badge" id="list-account-badge"></span>
                   <span class="list-account-email" id="list-account-email"></span>
                 </div>
               </div>
-              <span class="list-meta" id="list-meta"></span>
             </div>
             <div class="list-head-actions">
               <button
@@ -115,7 +134,7 @@
                 data-action="toggle-unread-only"
                 aria-pressed="false"
                 aria-label="只看未读邮件"
-              >只看未读</button>
+              >未读</button>
               <button
                 class="btn ghost small"
                 id="flagged-toggle"
@@ -123,7 +142,8 @@
                 data-action="toggle-flagged-only"
                 aria-pressed="false"
                 aria-label="只看星标邮件"
-              >只看星标</button>
+              >星标</button>
+              <button class="btn ghost small" id="advanced" type="button" disabled>高级搜索</button>
               <button
                 class="btn ghost small"
                 id="mark-all-read"
@@ -213,7 +233,7 @@
         <section class="reader-pane" id="reader-pane" aria-label="邮件阅读区" aria-live="polite">
           <div class="reader" id="reader">
             <div class="reader-placeholder">
-              <span class="placeholder-icon" aria-hidden="true">✉</span>
+              <span class="placeholder-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5h14q2 0 2 2v10q0 2-2 2H5q-2 0-2-2V7q0-2 2-2ZM3 7l9 6 9-6"/></svg></span>
               <p class="placeholder-title">选择一封邮件开始阅读</p>
               <p class="placeholder-hints"><kbd>C</kbd> 写信 · <kbd>/</kbd> 搜索 · <kbd>?</kbd> 快捷键</p>
             </div>
