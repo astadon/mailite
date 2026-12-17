@@ -348,7 +348,7 @@ function handleKeydown(event) {
     event.preventDefault();
     const direction = key === 'j' || event.key === 'ArrowDown' ? 1 : -1;
     // 阅读中直接切换上/下一封；列表状态下仅移动高亮。
-    if (state.currentMessage) {
+    if (state.selectedUid != null) {
       navigateMessage(direction);
     } else {
       moveActiveMessage(direction);
@@ -364,7 +364,7 @@ function handleKeydown(event) {
     openMessage(state.activeUid);
     return;
   }
-  if (key === 'u' && state.currentMessage) {
+  if (key === 'u' && state.selectedUid != null) {
     event.preventDefault();
     closeReader();
     return;
@@ -851,23 +851,23 @@ function startAutoRefresh() {
 /* ---------------- 新邮件系统通知 ---------------- */
 
 function notificationSupported() {
-  return inDesktopShell() || typeof window.Notification === 'function';
+  return usesNativeNotificationService() || typeof window.Notification === 'function';
 }
 
-/** 桌面端由本地服务调用系统通知通道，不依赖 WebView 的 Notification 实现。 */
-function inDesktopShell() {
-  return Boolean(window.__TAURI_INTERNALS__?.invoke);
+/** Windows 使用 WebView2 的通知权限与通知接口，其余桌面端走本地服务。 */
+function usesNativeNotificationService() {
+  return Boolean(window.__TAURI_INTERNALS__?.invoke) && !/Windows/i.test(navigator.userAgent);
 }
 
 async function currentNotificationPermission() {
   if (!notificationSupported()) return 'unsupported';
-  if (inDesktopShell()) return 'granted';
+  if (usesNativeNotificationService()) return 'granted';
   return window.Notification.permission;
 }
 
 async function requestNotificationPermission() {
   if (!notificationSupported()) return 'unsupported';
-  if (inDesktopShell()) return 'granted';
+  if (usesNativeNotificationService()) return 'granted';
   try {
     const result = await window.Notification.requestPermission();
     return result === 'granted' || result === 'denied' ? result : 'default';
@@ -957,7 +957,7 @@ async function saveNotificationPreference(notifications) {
 }
 
 async function sendSystemNotification({ title, body }) {
-  if (inDesktopShell()) {
+  if (usesNativeNotificationService()) {
     try {
       await api.sendNotification({ title, body });
     } catch {
@@ -2003,7 +2003,7 @@ function renderMessages() {
     check.dataset.uid = String(message.uid);
     item.classList.toggle('is-checked', check.checked);
 
-    // 用 label 包住复选框，扩大整行的勾选可点区域。
+    // 用 label 包住复选框，扩大勾选可点区域。
     const checkWrap = document.createElement('label');
     checkWrap.className = 'message-check-wrap';
     checkWrap.append(check);
@@ -2216,7 +2216,8 @@ function moveActiveMessage(direction) {
   state.activeUid = state.messages[nextIndex].uid;
   updateActiveInList();
   const item = els.messageList.querySelector(`li[data-uid="${state.activeUid}"] .message-item`);
-  if (item) item.scrollIntoView({ block: 'nearest' });
+  item?.focus({ preventScroll: true });
+  item?.scrollIntoView({ block: 'nearest' });
 }
 
 /** 阅读中切换上/下一封邮件；到达顶部时提示，底部会自动加载下一页。 */
@@ -2238,6 +2239,7 @@ async function navigateMessage(direction) {
     toast(direction > 0 ? '没有更早的邮件了' : '没有更新的邮件了');
     return;
   }
+  if (els.messageList.contains(document.activeElement)) document.activeElement.blur();
   openMessage(target.uid);
   const item = els.messageList.querySelector(`li[data-uid="${target.uid}"] .message-item`);
   if (item) item.scrollIntoView({ block: 'nearest' });
@@ -2246,7 +2248,7 @@ async function navigateMessage(direction) {
 function applyMessageState(button, message) {
   button.classList.toggle('is-unread', !message.seen);
   button.classList.toggle('is-flagged', Boolean(message.flagged));
-  button.classList.toggle('is-selected', message.uid === state.selectedUid);
+  button.setAttribute('aria-current', String(message.uid === state.selectedUid));
   const row = button.closest('.message-row');
   if (row) {
     row.classList.toggle('is-open', message.uid === state.selectedUid);
@@ -2535,7 +2537,7 @@ function updateSelectionInList() {
   for (const item of els.messageList.querySelectorAll('li[data-uid]')) {
     const selected = Number(item.dataset.uid) === state.selectedUid;
     const button = item.querySelector('.message-item');
-    if (button) button.classList.toggle('is-selected', selected);
+    button?.setAttribute('aria-current', String(selected));
     item.classList.toggle('is-open', selected);
   }
 }
@@ -3458,6 +3460,8 @@ function renderReaderPlaceholder() {
 
 function closeReader() {
   messageRequestId++;
+  state.activeUid = null;
+  updateActiveInList();
   state.currentMessage = null;
   state.selectedUid = null;
   els.app.classList.remove('show-reader');

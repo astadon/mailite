@@ -1159,48 +1159,59 @@ a {
   background: var(--panel-soft);
 }
 
-.message-row.is-checked,
-.message-row.is-open,
-.message-row.is-active {
-  background: var(--accent-soft);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 32%, transparent);
+.message-row.is-checked {
+  background: color-mix(in srgb, var(--accent-soft) 62%, var(--panel));
 }
 
-/* 整行共用底色，行内容与复选框栏不再出现色块断层。 */
-.message-row .message-item,
-.message-row .message-item:hover,
-.message-row .message-item.is-unread,
-.message-row .message-item.is-unread:hover,
-.message-row .message-item.is-selected {
-  background: transparent;
+.message-row.is-open {
+  background: var(--accent-soft);
+}
+
+.message-row.is-open::before {
+  content: "";
+  position: absolute;
+  inset: 12px auto 12px 0;
+  width: 3px;
+  border-radius: 3px;
+  background: var(--accent);
+}
+
+body:not(:has(:focus-visible)) .message-row.is-active:not(.is-open),
+.message-row:has(.message-item:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 .message-row .message-item {
   flex: 1 1 0;
   width: auto;
   min-width: 0;
-  border-bottom: none;
+  min-height: 74px;
+  border: none;
+  outline: none;
+  border-radius: inherit;
 }
 
+/* 头像始终用于打开邮件，独立勾选区位于头像下方。 */
 .message-check-wrap {
   position: absolute;
   flex: 0 0 auto;
   align-self: center;
   width: 28px;
   height: 28px;
-  margin-left: 0;
-  margin-right: 0;
   left: 15px;
-  top: 13px;
+  bottom: 2px;
   z-index: 1;
+  cursor: pointer;
   opacity: 0;
+  pointer-events: none;
 }
 
-/* 复选框与头像共用同一位置，触屏与键盘也可以操作。 */
-.message-row:is(:hover, :has(:focus-visible), .is-checked) .message-check-wrap,
-.message-list:has(.is-checked) .message-check-wrap { opacity: 1; }
-.message-row:is(:hover, :has(:focus-visible), .is-checked) .avatar-wrap,
-.message-list:has(.is-checked) .avatar-wrap { opacity: 0; }
+.message-row:is(:hover, :has(.message-check:focus-visible), .is-checked) .message-check-wrap,
+.message-list:has(.is-checked) .message-check-wrap {
+  opacity: 1;
+  pointer-events: auto;
+}
 
 .message-check {
   position: absolute;
@@ -1305,7 +1316,7 @@ a {
   background: var(--accent);
   opacity: 0;
   transition: opacity 0.15s;
-  left: -8px;
+  left: -7px;
 }
 
 .message-item.is-unread .unread-dot {
@@ -3250,7 +3261,7 @@ a {
     width: 32px;
     height: 32px;
     left: 13px;
-    top: 11px;
+    bottom: 0;
   }
 
   .message-check {
@@ -3320,8 +3331,7 @@ a {
     opacity: 1;
   }
 
-  .message-row .message-check-wrap { position: relative; left: auto; top: auto; opacity: 1; }
-  .message-list .message-row .message-item .avatar-wrap,
+  .message-row .message-check-wrap { position: relative; left: auto; bottom: auto; opacity: 1; pointer-events: auto; }
   .message-list .message-row .message-item .message-marks { opacity: 1; }
   .message-list .message-row .message-item .message-time { visibility: visible; }
   .message-row .message-item { padding-left: 4px; }

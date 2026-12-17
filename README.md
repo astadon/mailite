@@ -13,7 +13,8 @@
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/astadon/mailite/releases/download/v0.2.4/Mailite_0.2.4_aarch64.dmg">下载 macOS 版 · Apple Silicon</a></strong>
+  <strong><a href="https://github.com/astadon/mailite/releases/download/v0.2.5/Mailite_0.2.5_x64-setup.exe">下载 Windows 版 · x64</a></strong>
+  &nbsp; · &nbsp; <strong><a href="https://github.com/astadon/mailite/releases/download/v0.2.4/Mailite_0.2.4_aarch64.dmg">下载 macOS 版 · Apple Silicon</a></strong>
   &nbsp; · &nbsp; <a href="https://github.com/astadon/mailite/releases">版本记录</a>
   &nbsp; · &nbsp; <a href="docs/guide.md">使用与开发指南</a>
   &nbsp; · &nbsp; <a href="LICENSE">MIT License</a>
@@ -32,11 +33,17 @@
 
 ### macOS 桌面版
 
-1. 从 [GitHub Releases](https://github.com/astadon/mailite/releases/latest) 下载 DMG 和 `SHA256SUMS.txt`。当前安装包适用于 Apple Silicon，无需安装 Node.js。
+1. 从 [GitHub Releases](https://github.com/astadon/mailite/releases/tag/v0.2.4) 下载 DMG 和 `SHA256SUMS.txt`。当前安装包适用于 Apple Silicon，无需安装 Node.js。
 2. 在下载目录运行 `shasum -a 256 -c SHA256SUMS.txt`，确认结果为 `OK`。
 3. 打开 DMG，将 Mailite 拖入「应用程序」。
 
 > 当前版本使用本地临时签名，未经 Apple 公证。macOS 可能阻止首次打开。请核对来源和校验值，或选择从源码运行。
+
+### Windows 桌面版
+
+面向 Windows 10/11 x64。此版本在 macOS 上交叉编译，尚未完成 Windows 实机验证。请从 [v0.2.5 发布页](https://github.com/astadon/mailite/releases/tag/v0.2.5) 下载安装包与校验文件，核对 SHA-256 后运行 `Mailite_0.2.5_x64-setup.exe`，按提示为当前用户安装。安装包内含邮件服务，无需另装 Node.js。缺少 Microsoft Edge WebView2 运行时的电脑需要联网完成安装。
+
+账户配置和密钥保存在 `%APPDATA%\mailite`。请勿把该目录作为问题附件上传。当前安装包未使用 Windows 代码签名证书，首次运行可能出现未知发布者提示。
 
 ### 从源码运行
 
@@ -83,8 +90,11 @@ npm start
 ```bash
 npm test              # 离线单元测试与 API 测试
 npm run test:ui       # 使用本机 Chrome 和模拟邮箱运行界面回归
-npm run desktop:build # macOS 打包，需 Rust、Tauri CLI 2 和 Bun
+npm run desktop:build # 按当前平台打包，需 Rust、Tauri CLI 2 和 Bun
+npm run desktop:windows # Windows x64 安装包（NSIS）
 ```
+
+在 Windows 上构建时，请安装 Visual Studio Build Tools 的「使用 C++ 的桌面开发」工作负载、Windows SDK 和 Rust MSVC 工具链，执行 `npm ci` 后运行 `npm run desktop:windows`。安装包位于 `src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/`。
 
 欢迎通过 [Issues](https://github.com/astadon/mailite/issues) 提交问题或建议。请附上系统、版本和复现步骤，隐去邮箱地址、邮件正文、授权码和登录链接。提交代码前可[启用本地隐私检查](docs/guide.md#提交前隐私检查)。
 

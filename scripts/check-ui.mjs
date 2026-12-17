@@ -154,6 +154,43 @@ try {
   releaseRefresh();
   console.log('切回账户到缓存列表绘制约 ' + elapsed + ' ms（模拟邮箱，刷新尚未返回）');
   assert(requests.some(url => url.includes('/b/folders?inboxOnly=1')));
+  // 用两封邮件验证阅读、勾选和键盘定位互不覆盖。
+  await page.route('**/messages?*', route => {
+    const messages = [2, 1].map(uid => ({
+      uid, subject: 'Row ' + uid, from: { address: 'sender@example.com' },
+      date: '2026-01-01', seen: true, snippet: 'Preview',
+    }));
+    return route.fulfill({ json: { messages, total: 2, page: 1, pageSize: 20, hasMore: false } });
+  });
+  let finishFirst;
+  const firstPending = new Promise(resolve => { finishFirst = resolve; });
+  await page.route('**/messages/2?*', async route => {
+    await firstPending;
+    await route.fulfill({ json: { uid: 2, subject: 'Row 2', seen: true, text: 'Late reply' } });
+  });
+  await page.reload();
+  const rows = page.locator('.message-row');
+  await rows.first().locator('.avatar').click();
+  assert.equal(await rows.first().locator('.message-item').getAttribute('aria-current'), 'true');
+  await page.keyboard.press('ArrowDown');
+  await page.waitForSelector('[data-action="reply"]');
+  finishFirst();
+  assert.equal(await rows.last().locator('.message-item').getAttribute('aria-current'), 'true');
+  await rows.first().hover();
+  await rows.first().locator('.message-check').check();
+  assert.equal(await rows.evaluateAll(items => items.every(row =>
+    getComputedStyle(row.querySelector('.avatar-wrap')).opacity === '1')), true);
+  assert.equal(await page.locator('.is-open.is-checked').count(), 0);
+  assert.equal(await page.locator('.message-row.is-checked').count(), 1);
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('.message-row.is-checked').count(), 0);
+  await rows.last().locator('.avatar').click();
+  await page.keyboard.press('u');
+  assert.equal(await page.locator('.message-row:is(.is-open, .is-active)').count(), 0);
+  await page.keyboard.press('ArrowUp');
+  assert.equal(await rows.last().locator('.message-item:focus').count(), 1);
+  await page.keyboard.press('Enter');
+  assert.equal(await rows.last().locator('[aria-current="true"]').count(), 1);
   assert.deepEqual(errors, []);
   console.log('浏览器回归通过：正文缓存、关闭写信确认、发送失败与重试、跨账户延迟响应、当前文件夹高级搜索和默认加载远程图片。');
 } finally {

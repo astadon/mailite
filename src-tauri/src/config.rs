@@ -76,6 +76,7 @@ pub fn resolve_data_dir() -> Result<PathBuf, String> {
         }
     }
 
+    #[cfg(unix)]
     let home = std::env::var("HOME").map_err(|_| "无法确定用户主目录。".to_string())?;
 
     #[cfg(target_os = "macos")]
@@ -88,8 +89,14 @@ pub fn resolve_data_dir() -> Result<PathBuf, String> {
 
     #[cfg(target_os = "windows")]
     {
-        let appdata = std::env::var("APPDATA").unwrap_or_else(|_| format!("{home}\\AppData\\Roaming"));
-        Ok(Path::new(&appdata).join("mailite"))
+        let appdata = std::env::var_os("APPDATA")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("USERPROFILE")
+                .filter(|value| !value.is_empty())
+                .map(|home| PathBuf::from(home).join("AppData").join("Roaming")))
+            .ok_or_else(|| "无法确定 Windows 应用数据目录。".to_string())?;
+        Ok(appdata.join("mailite"))
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]

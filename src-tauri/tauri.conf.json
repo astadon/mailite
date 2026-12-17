@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Mailite",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "identifier": "com.mailite.desktop",
   "build": {
     "frontendDist": "../public"
@@ -13,7 +13,6 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["app", "dmg"],
     "macOS": {
       "signingIdentity": "-"
     },
@@ -25,8 +24,7 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "../public": "public",
-      "resources/mailite-server": "mailite-server"
+      "../public": "public"
     }
   }
 }

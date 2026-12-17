@@ -18,6 +18,7 @@ struct AppState {
 
 /// 桌面端启动的本地 Node 服务进程，退出应用时一并结束。
 struct ServerState {
+    #[cfg(target_os = "macos")]
     port: u16,
     child: Mutex<Option<Child>>,
 }
@@ -95,13 +96,14 @@ fn spawn_server(app: &tauri::AppHandle, port: u16) -> Result<Child, String> {
 
     #[cfg(not(debug_assertions))]
     {
+        #[cfg(unix)]
         use std::fs;
 
         let resource_dir = app
             .path()
             .resource_dir()
             .map_err(|error| format!("无法定位应用资源目录：{error}"))?;
-        let server = resource_dir.join("mailite-server");
+        let server = resource_dir.join(format!("mailite-server{}", std::env::consts::EXE_SUFFIX));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -115,6 +117,11 @@ fn spawn_server(app: &tauri::AppHandle, port: u16) -> Result<Child, String> {
         command.arg("--public-dir").arg(resource_dir.join("public"));
     }
 
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
     command
         .arg("--no-open")
         .arg("--port")
@@ -133,9 +140,9 @@ fn open_external(url: &tauri::Url) {
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("cmd")
-            .args(["/C", "start", "", url.as_str()])
-            .spawn();
+        if matches!(url.scheme(), "http" | "https" | "mailto") {
+            let _ = Command::new("explorer.exe").arg(url.as_str()).spawn();
+        }
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -195,6 +202,7 @@ pub fn run() {
             }
 
             app.manage(ServerState {
+                #[cfg(target_os = "macos")]
                 port,
                 child: Mutex::new(Some(child)),
             });
