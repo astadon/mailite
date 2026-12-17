@@ -35,6 +35,9 @@ function isTimeoutError(error) {
     error instanceof MailTimeoutError ||
     error?.code === 'ETIMEDOUT' ||
     error?.code === 'ESOCKETTIMEDOUT' ||
+    error?.code === 'ETIMEOUT' ||
+    error?.code === 'CONNECT_TIMEOUT' ||
+    error?.code === 'GREETING_TIMEOUT' ||
     /timed?\s*out|timeout/i.test(String(error?.message || ''))
   );
 }
@@ -166,7 +169,7 @@ export class MailService {
     const hint = PROVIDER_HINTS[account.provider] || PROVIDER_HINTS.custom;
     if (isTimeoutError(error)) {
       const seconds = Math.round(this.#timeoutMs / 1000);
-      return `${stage} 连接超时（${seconds} 秒），请检查网络或服务器设置。${hint}`;
+      return `${stage} 连接超时（${seconds} 秒），请检查网络或服务器设置。`;
     }
     if (isAuthError(error)) {
       return `${stage} 认证失败：邮箱账号或授权码不正确。${hint}`;
@@ -191,7 +194,10 @@ export class MailService {
     if (error instanceof MailError) return error;
     if (isTimeoutError(error)) {
       const seconds = Math.round(this.#mailTimeoutMs / 1000);
-      return new MailError(502, `IMAP ${action}超时（${seconds} 秒），请检查网络或服务器设置。`);
+      const hint = account?.provider === 'gmail'
+        ? '请检查网络能否连接 imap.gmail.com:993。'
+        : '请检查网络或服务器设置。';
+      return new MailError(502, `IMAP ${action}超时（${seconds} 秒）。${hint}`);
     }
     if (isAuthError(error)) {
       return new MailError(400, 'IMAP 认证失败：邮箱账号或授权码不正确，请重新添加账户。');
@@ -234,7 +240,8 @@ export class MailService {
     }
   }
 
-  async listMessages(accountId, { folder, page, pageSize, search, unreadOnly, flaggedOnly, filters, sync } = {}) {
+  async listMessages(accountId, request = {}, { signal } = {}) {
+    const { folder, page, pageSize, search, unreadOnly, flaggedOnly, filters, sync, headerPage } = request;
     const account = this.#requireAccount(accountId);
     const normalized = {
       folder: normalizeFolder(folder),
@@ -245,6 +252,19 @@ export class MailService {
       unreadOnly: unreadOnly === true,
       flaggedOnly: flaggedOnly === true,
     };
+    const boundary = headerPage || request.cursor;
+    if (boundary) {
+      const key = headerPage ? 'headerPage' : 'cursor';
+      normalized[key] = {};
+      if (boundary.beforeUid != null || !headerPage) {
+        const beforeUid = normalizeUid(boundary.beforeUid);
+        const validity = String(boundary.validity || '');
+        if (beforeUid > 0xffffffff || !/^[1-9]\d{0,9}$/.test(validity)) {
+          throw new MailError(400, '分页标识不合法。');
+        }
+        normalized[key] = { beforeUid, validity };
+      }
+    }
     if (sync) {
       normalized.sync = { validity: String(sync.validity || '') };
       if (sync.known) normalized.sync.known = normalizeUidList(sync.known);
@@ -255,8 +275,9 @@ export class MailService {
       throw new MailError(400, `每页数量必须在 1-${MAX_PAGE_SIZE} 之间。`);
     }
     try {
-      return await this.#imap.listMessages(account, normalized, { timeoutMs: this.#mailTimeoutMs });
+      return await this.#imap.listMessages(account, normalized, { timeoutMs: this.#mailTimeoutMs, signal });
     } catch (error) {
+      if (signal?.aborted) throw error;
       throw this.#mapImapError(error, '获取邮件列表', account);
     }
   }

@@ -1,15 +1,22 @@
-// 所有网络请求均由测试接管，模拟两个账户具有相同的 UID。
-import { chromium } from 'playwright-core';
+// 所有网络请求均由测试接管，模拟多个账户具有相同的 UID。
+import { launchUiBrowser } from './ui-browser.mjs';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 
-const browser = await chromium.launch({ channel: 'chrome' });
+const browser = await launchUiBrowser();
 try {
   const page = await browser.newPage();
   page.setDefaultTimeout(6000);
+  const csrfToken = randomUUID();
   const errors = [];
   const requests = [];
   let sends = 0;
   let reads = 0;
+  let holdSlow = true;
+  let releaseSlow;
+  const slowPending = new Promise(resolve => { releaseSlow = resolve; });
+  let releaseStartup;
+  const startupPending = new Promise(resolve => { releaseStartup = resolve; });
   let releaseFolders, releaseRefresh;
   const foldersPending = new Promise(resolve => { releaseFolders = resolve; });
   const refreshPending = new Promise(resolve => { releaseRefresh = resolve; });
@@ -37,13 +44,18 @@ try {
     };
     requests.push(path + url.search);
     let json = {};
-    if (path === '/api/session') json = { csrfToken: 'test' };
+    if (path === '/api/session') json = { csrfToken };
     if (path === '/api/accounts') {
-      json.accounts = ['a', 'b'].map(id => ({ id, email: id + '.long-mail-address@example.com', provider: 'gmail' }));
+      json.accounts = ['a', 'b', 'c'].map(id => ({ id, email: id + '.long-mail-address@example.com', provider: 'gmail' }));
     }
     if (path.endsWith('/folders') && id === 'a' && !url.search) await foldersPending;
-    if (path.endsWith('/folders')) json.folders = [{ path: 'INBOX', name: 'INBOX', unread: 0 }];
+    if (path.endsWith('/folders')) json.folders = [{ path: 'INBOX', name: 'INBOX', unread: id === 'b' ? 12 : 0 }];
+    if (path.endsWith('/folders') && id === 'c' && url.search && holdSlow) {
+      await slowPending;
+      json.folders[0].unread = 99;
+    }
     if (path.endsWith('/messages')) {
+      if (id === 'a') await startupPending;
       json = { messages: [message], total: 1, page: 1, pageSize: 20, hasMore: false, validity: '9' };
       if (url.searchParams.has('previews')) {
         json = { previews: [{ uid: 1, snippet: '摘要 ' + id }] };
@@ -61,12 +73,22 @@ try {
       await delayed;
       json = { flagged: true };
     }
-    if (path.endsWith('/send') && ++sends === 1) {
-      return route.fulfill({ status: 502, json: { error: '超时' } });
+    if (path.endsWith('/send')) {
+      if (++sends === 1) return route.fulfill({ status: 502, json: { error: '超时' } });
+      if (sends === 2) return route.fulfill({ status: 200, body: '' });
+      json = { ok: true };
     }
     await route.fulfill({ json });
   });
   await page.goto('http://localhost:3789');
+  // 首屏和目录均未返回，其他账户仍应显示未读数，但不能抢先取邮件。
+  const accountB = page.locator('.account-main[data-id="b"]');
+  await accountB.locator('.account-unread').filter({ hasText: /^12$/ }).waitFor();
+  assert.equal(requests.some(path => path.includes('/b/messages?')), false);
+  const originalB = await accountB.elementHandle();
+  const preheated = page.waitForRequest(req => req.url().includes('/b/messages?') && req.url().includes('fast=1'));
+  releaseStartup();
+  await preheated;
   assert.equal(await page.locator('#unified, #remote-images, #local-drafts').count(), 0);
   await page.locator('.message-item').getByText('Test a').waitFor();
   await page.getByText('摘要 a').waitFor();
@@ -112,8 +134,11 @@ try {
   await page.getByText(/发送结果暂时/).waitFor();
   assert.equal(await page.inputValue('textarea'), 'saved reply');
   await click('button[type=submit]');
+  await page.getByText('发送结果暂时无法确认，请先检查已发送邮件，避免重复发送。', { exact: true }).waitFor();
+  assert.equal(await page.inputValue('textarea'), 'saved reply');
+  await click('button[type=submit]');
   await page.waitForSelector('.modal', { state: 'detached' });
-  assert.equal(sends, 2);
+  assert.equal(sends, 3);
   assert.equal(await page.evaluate(() => Object.keys(localStorage).some(k => k.startsWith('mailite:draft:'))), false);
 
   const pending = page.waitForRequest(req => req.url().endsWith('/flags'));
@@ -122,6 +147,18 @@ try {
   await click('[data-action="select-account"][data-id="b"]');
   await page.locator('.message-item').getByText('Test b').click();
   await page.locator('#reader').getByText('Test b').waitFor();
+  assert.ok(await originalB.evaluate(el => el.isConnected && el.getAttribute('aria-current') === 'true'));
+  assert.equal(await page.locator('.account-main[aria-current="true"]').count(), 1);
+  await page.locator('.message-row').hover();
+  await page.locator('.message-check').check();
+  const beforeRepeat = requests.filter(path => path.includes('/b/messages?')).length;
+  await accountB.focus();
+  await page.keyboard.press('Enter');
+  assert.ok(await originalB.evaluate(el => document.activeElement === el));
+  assert.ok(await page.locator('.message-check').isChecked());
+  assert.ok(await page.locator('#reader').getByText('Test b').isVisible());
+  assert.equal(requests.filter(path => path.includes('/b/messages?')).length, beforeRepeat);
+  await page.locator('.message-check').uncheck();
   assert(requests.some(url => url.includes('/b/messages/1')));
   const finished = page.waitForResponse(res => res.url().endsWith('/flags'));
   releaseFlag();
@@ -129,12 +166,11 @@ try {
   await click('#advanced');
   await page.fill('input[name=from]', 'sender@example.com');
   await page.fill('input[name=until]', '2026-01-31');
-  await click('.inbox-search button');
+  await click('.inbox-search [type=submit]');
   await page.locator('.mail-result').waitFor();
   assert(requests.some(url => url.includes('from=sender%40example.com') && url.includes('until=2026-01-31')));
   await page.check('[name=attachments]');
-  await click('.inbox-search button');
-  await page.getByText('已显示 0 封').waitFor();
+  await page.getByText('没有找到带附件的邮件').waitFor();
   await click('.modal-close');
   assert.equal(await page.locator('.message-item.is-flagged').count(), 0);
   await page.waitForSelector('[data-action="reply"]');
@@ -154,6 +190,17 @@ try {
   releaseRefresh();
   console.log('切回账户到缓存列表绘制约 ' + elapsed + ' ms（模拟邮箱，刷新尚未返回）');
   assert(requests.some(url => url.includes('/b/folders?inboxOnly=1')));
+  // 账号 C 的后台状态仍然挂起，前台切入再离开后，迟到的 99 不应覆盖最新的 0。
+  const accountC = page.locator('.account-main[data-id="c"]');
+  await accountC.click();
+  await page.locator('.folder-btn[data-path="INBOX"]').waitFor();
+  await page.locator('.account-main[data-id="a"]').click();
+  const slowResponse = page.waitForResponse(res => res.url().includes('/c/folders?inboxOnly=1'));
+  holdSlow = false;
+  releaseSlow();
+  await (await slowResponse).finished();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.ok(await accountC.locator('.account-unread').isHidden());
   // 用两封邮件验证阅读、勾选和键盘定位互不覆盖。
   await page.route('**/messages?*', route => {
     const messages = [2, 1].map(uid => ({

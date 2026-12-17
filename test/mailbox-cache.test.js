@@ -83,3 +83,35 @@ test('读信和星标更新保留首页，隔离同 UID 的其他账户，移动
   assert.equal(cache.read('a', 'INBOX', 20), undefined);
   assert(cache.read('b', 'INBOX', 20));
 });
+
+test('增量同步复用未变化的邮件，标志变化时保留旧快照', async () => {
+  const row = { uid: 7, seen: false, flagged: false, snippet: '预览' };
+  let seen = false;
+  const cache = createMailboxCache({
+    listMessages: async (_, { sync }) => ({
+      validity: '1', messages: sync.known.length ? [{ uid: 7, unchanged: true, seen, flagged: false }] : [row],
+    }),
+  });
+  const refresh = async () => (await cache.refresh('a', 'INBOX', 20)).messages[0];
+  const initial = await refresh();
+  assert.equal(await refresh(), initial);
+  seen = true;
+  const changed = await refresh();
+  assert.notEqual(changed, initial);
+  assert.equal(initial.seen, false);
+  assert.deepEqual(changed, { ...row, seen: true });
+});
+
+test('后台未读数同步到对应账户目录，不延长目录缓存时间', async () => {
+  let now = 0;
+  const cache = createMailboxCache({
+    listFolders: async () => ({ folders: [{ path: 'INBOX', unread: 3 }, { path: 'Archive', unread: 5 }] }),
+  }, () => now);
+  await Promise.all(['a', 'b'].map(id => cache.refreshFolders(id)));
+  now = 59000;
+  cache.updateInboxUnread('a', 0);
+  assert.deepEqual(cache.folders('a').map(folder => folder.unread), [0, 5]);
+  assert.equal(cache.folders('b')[0].unread, 3);
+  now = 60000;
+  assert.equal(cache.folders('a'), undefined);
+});

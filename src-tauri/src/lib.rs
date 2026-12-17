@@ -157,6 +157,8 @@ fn create_main_window(app: &tauri::AppHandle, port: u16) -> Result<(), String> {
         .title("轻邮 Mailite")
         .inner_size(1280.0, 820.0)
         .min_inner_size(960.0, 640.0)
+        // 让 WebView 将文件拖放交给页面处理，写信窗口才能收到原始文件。
+        .disable_drag_drop_handler()
         // 主窗口只允许停留或跳转到本机服务，外部链接交给系统浏览器。
         .on_navigation(|target| {
             target.scheme() == "http"

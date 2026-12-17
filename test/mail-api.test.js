@@ -348,6 +348,76 @@ test('POST 发送邮件成功透传，附件超限映射为 400 中文错误', a
   assert.match((await tooLarge.json()).error, /10MB/);
 });
 
+function sendFiles(instance, id, files, { count = files.length, csrf = true } = {}) {
+  const form = new FormData();
+  form.append('message', JSON.stringify({
+    to: 'team@example.com', subject: '品牌提案', text: '正文\n下一行', attachmentCount: count,
+  }));
+  for (const file of files) form.append('attachment', file);
+  return fetch(`${instance.url}/api/accounts/${id}/send`, {
+    method: 'POST',
+    headers: csrf ? { 'x-csrf-token': instance.csrfToken } : {},
+    body: form,
+  });
+}
+
+test('multipart 发信保留中文文件名、二进制内容和顺序，继续兼容旧版附件', async t => {
+  const { instance, mailService } = await startServer(t);
+  const account = await createAccount(instance);
+  const bytes = Buffer.from([0, 1, 10, 13, 255, 254, 128, 0]);
+  const files = [
+    new File([bytes], '设计 方案.pdf', { type: 'application/pdf' }),
+    new File(['第二份'], '说明.txt', { type: 'text/plain' }),
+  ];
+  const response = await sendFiles(instance, account.id, files);
+  assert.equal(response.status, 200);
+  const { id, message } = mailService.calls.sendMessage[0];
+  assert.equal(id, account.id);
+  assert.equal(message.text, '正文\n下一行');
+  assert.equal(message.subject, '品牌提案');
+  const attachments = normalizeOutgoingAttachments(message.attachments);
+  assert.deepEqual(attachments.map(item => item.filename), ['设计 方案.pdf', '说明.txt']);
+  assert.equal(attachments[0].contentType, 'application/pdf');
+  assert(attachments[0].content.equals(bytes));
+  assert.equal(attachments[1].content.toString(), '第二份');
+  const legacy = normalizeOutgoingAttachments([{
+    filename: files[0].name, contentType: files[0].type, contentBase64: bytes.toString('base64'),
+  }]);
+  assert.deepEqual(legacy[0], attachments[0]);
+});
+
+test('本地邮件服务缺少明确回执时不返回发送成功', async t => {
+  const { instance, mailService } = await startServer(t);
+  const { id } = await createAccount(instance);
+  mailService.sendMessage = async () => undefined;
+  const response = await fetch(`${instance.url}/api/accounts/${id}/send`, {
+    method: 'POST',
+    headers: writeHeaders(instance),
+    body: JSON.stringify({ to: 'a@example.com', text: '正文' }),
+  });
+  assert.equal(response.status, 502);
+  assert.match((await response.json()).error, /无法确认/);
+});
+
+test('multipart 发信缺少令牌、缺件、空件或超限时拒绝整封邮件', async t => {
+  const { instance, mailService } = await startServer(t);
+  const { id } = await createAccount(instance);
+  const item = new File(['x'], 'note.txt');
+  assert.equal((await sendFiles(instance, id, [item], { csrf: false })).status, 403);
+  for (const [files, count, reason] of [
+    [[], 1, /数量不匹配/],
+    [[item], 2, /数量不匹配/],
+    [[new File([], 'empty.txt')], 1, /附件为空/],
+    [[item, item, item, item], 4, /最多只能添加/],
+    [[new File([Buffer.alloc(10 * 1024 * 1024)], 'full.bin'), item], 2, /10MB/],
+  ]) {
+    const response = await sendFiles(instance, id, files, { count });
+    assert.equal(response.status, 400);
+    assert.match((await response.json()).error, reason);
+  }
+  assert.equal(mailService.calls.sendMessage.length, 0);
+});
+
 test('账户不存在返回 404，参数非法返回 400', async (t) => {
   const fake = createFakeMailService();
   const { instance } = await startServer(t, { mailService: fake });
@@ -844,4 +914,84 @@ test('快速列表、摘要和收件箱状态请求只传递指定 UID 和选项
   }
   assert.deepEqual(normalized, [{ validity: '99', known: [3, 5] }, { validity: '99', previews: [7] }]);
   await assert.rejects(service.listMessages(account.id, { sync: { previews: ['1:*'] } }), /UID/);
+});
+
+test('高级搜索按需透传邮件头分页标识，拒绝错误 UID 和缺失的文件夹版本', async t => {
+  const { instance, mailService } = await startServer(t);
+  const account = await createAccount(instance);
+  const normalized = [];
+  const service = new MailService({
+    configStore: { getAccountWithSecret: () => account },
+    imap: { listMessages: async (_, options) => {
+      normalized.push(options);
+      return { messages: [] };
+    } },
+  });
+  mailService.listMessages = (...args) => service.listMessages(...args);
+  const url = instance.url + '/api/accounts/' + account.id + '/messages?headersOnly=1&from=team';
+  for (const suffix of ['', '&page=2&beforeUid=123&validity=45']) {
+    assert.equal((await fetch(url + suffix)).status, 200);
+  }
+  assert.deepEqual(normalized.map(row => row.headerPage), [{}, { beforeUid: 123, validity: '45' }]);
+  assert.deepEqual(normalized[1].filters, { from: 'team' });
+  for (const suffix of ['&beforeUid=1:*&validity=45', '&beforeUid=1', '&beforeUid=0&validity=1']) {
+    assert.equal((await fetch(url + suffix)).status, 400);
+  }
+  assert.equal(normalized.length, 2);
+  const regular = url.split('?')[0] + '?page=2&unreadOnly=1&beforeUid=123';
+  assert.equal((await fetch(regular)).status, 400);
+  assert.equal((await fetch(regular + '&validity=45')).status, 200);
+  assert.deepEqual(normalized[2].cursor, { beforeUid: 123, validity: '45' });
+  assert.equal(normalized[2].headerPage, undefined);
+  assert.equal(normalized[2].unreadOnly, true);
+});
+
+test('断开搜索请求时通知本地邮件服务，后续请求继续可用', async t => {
+  const { instance, mailService } = await startServer(t);
+  const { id } = await createAccount(instance);
+  let started, cancelled;
+  const received = new Promise(resolve => { started = resolve; });
+  const stopped = new Promise(resolve => { cancelled = resolve; });
+  const original = mailService.listMessages;
+  mailService.listMessages = async (_, options, { signal }) => {
+    started();
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    cancelled();
+    signal.throwIfAborted();
+  };
+  const url = instance.url + '/api/accounts/' + id + '/messages?search=demo';
+  const controller = new AbortController();
+  const pending = fetch(url, { signal: controller.signal });
+  await received;
+  controller.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  let timer;
+  try {
+    await Promise.race([stopped, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('搜索请求取消未通知服务端')), 2000);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+  mailService.listMessages = original;
+  assert.equal((await fetch(url)).status, 200);
+});
+
+test('Gmail 建连和问候超时只提示网络问题，认证失败单独提示', async () => {
+  const account = { provider: 'gmail' };
+  let code;
+  const service = new MailService({
+    configStore: { getAccountWithSecret: () => account },
+    imap: { listFolders: async () => { throw Object.assign(new Error('Command failed'), { code, authenticationFailed: code === 'AUTH' }); } },
+  });
+  for (code of ['CONNECT_TIMEOUT', 'GREETING_TIMEOUT', 'ETIMEOUT']) {
+    await assert.rejects(service.listFolders('demo'), error => {
+      assert.equal(error.status, 502);
+      assert.match(error.message, /超时.*imap\.gmail\.com:993/);
+      assert.doesNotMatch(error.message, /授权码|密码/);
+      return true;
+    });
+  }
+  code = 'AUTH';
+  await assert.rejects(service.listFolders('demo'), /认证失败/);
 });

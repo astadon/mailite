@@ -44,3 +44,22 @@ test('并发轮询限制为两个账户并保留结果顺序', async () => {
   assert.equal(max, 2);
   assert.deepEqual(result, [2, 4, 6, 8]);
 });
+
+test('即时命中仅用于已读邮件，旧请求不会在清空后恢复缓存', async () => {
+  let finish;
+  const response = new Promise(resolve => { finish = resolve; });
+  const cache = createReaderCache(async () => response);
+  const options = { folder: 'INBOX', uid: 7, allowRemoteImages: true };
+  const row = { seen: true, flagged: false };
+  const pending = cache.read('demo', options, row);
+  cache.clear();
+  finish({ uid: 7, seen: true, text: '示例正文' });
+  await pending;
+  assert.equal(cache.getCached('demo', options, row), null);
+  await cache.read('demo', options, row);
+  assert.equal(cache.getCached('demo', options, { ...row, seen: false }), null);
+  assert.equal(cache.getCached('demo', options, { ...row, flagged: true }).flagged, true);
+  assert.equal(cache.getCached('demo', options, row).flagged, false);
+  assert.equal(cache.getCached('demo', { ...options, folder: 'Archive' }, row), null);
+  assert.equal(cache.getCached('other', options, row), null);
+});

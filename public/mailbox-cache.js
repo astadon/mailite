@@ -44,6 +44,7 @@ export function createMailboxCache(api, now = Date.now) {
       if (!row.unchanged) return row;
       const old = known.get(row.uid);
       if (!old || !sync.validity || data.validity !== sync.validity) throw Error('邮件标识已变化，请刷新。');
+      if (old.seen === row.seen && old.flagged === row.flagged) return old;
       return { ...old, seen: row.seen, flagged: row.flagged };
     }).sort((a, b) => (Date.parse(b.date) || 0) - (Date.parse(a.date) || 0) || b.uid - a.uid);
     if (version === versions.get(id)) {
@@ -63,6 +64,11 @@ export function createMailboxCache(api, now = Date.now) {
 
   return {
     read, invalidate, updateFlags,
+    updateInboxUnread(id, unread) {
+      // 后台 STATUS 只更新收件箱，不延长其他目录的有效期。
+      const inbox = directory.get(id)?.folders?.find(folder => folder.path.toUpperCase() === 'INBOX');
+      if (inbox) inbox.unread = unread;
+    },
     folders(id) {
       const entry = directory.get(id);
       if (entry && now() - entry.time < 60_000) return entry.folders;

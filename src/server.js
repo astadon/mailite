@@ -7,6 +7,7 @@ import packageInfo from '../package.json' with { type: 'json' };
 import { searchFilters } from './mail/search.js';
 import { ConfigStore } from './config.js';
 import { createMailService } from './mail/service.js';
+import { MAX_ATTACHMENTS, MAX_ATTACHMENT_TOTAL_BYTES } from './mail/smtp.js';
 import { sendNativeNotification } from './notifications.js';
 import { normalizeAccountInput, normalizeAccountUpdate } from './providers.js';
 import { buildContentDisposition, generateCsrfToken, isAllowedOrigin, tokensMatch } from './security.js';
@@ -152,18 +153,34 @@ export async function createServer({
       const unreadOnly = requestUrl.searchParams.get('unreadOnly') === '1';
       const flaggedOnly = requestUrl.searchParams.get('flaggedOnly') === '1';
       const params = requestUrl.searchParams;
+      const boundary = { beforeUid: params.get('beforeUid'), validity: params.get('validity') };
+      const paging = params.get('headersOnly') === '1' ? { headerPage: boundary }
+        : params.has('beforeUid') ? { cursor: boundary } : {};
       const sync = params.get('fast') === '1' ? {
         validity: params.get('validity') || '',
         known: params.get('known')?.split(','),
         previews: params.get('previews')?.split(','),
       } : null;
-      const result = await callService(() =>
-        service.listMessages(id, {
-          folder, page, pageSize, search, unreadOnly, flaggedOnly,
-          ...searchFilters(params), ...(sync ? { sync } : {}),
-        }),
-      );
-      return sendJson(res, 200, result);
+      const controller = new AbortController();
+      const cancel = () => controller.abort();
+      // Bun 在客户端断开时触发请求的 aborted，Node 还会关闭响应。
+      req.once('aborted', cancel);
+      res.once('close', cancel);
+      try {
+        const result = await callService(() =>
+          service.listMessages(id, {
+            folder, page, pageSize, search, unreadOnly, flaggedOnly,
+            ...searchFilters(params), ...(sync ? { sync } : {}), ...paging,
+          }, { signal: controller.signal }),
+        );
+        if (!controller.signal.aborted) return sendJson(res, 200, result);
+      } catch (error) {
+        if (!controller.signal.aborted) throw error;
+      } finally {
+        req.off('aborted', cancel);
+        res.off('close', cancel);
+      }
+      return;
     }
 
     const batchFlagsMatch = pathname.match(/^\/api\/accounts\/([^/]+)\/messages\/batch\/flags$/);
@@ -358,7 +375,7 @@ export async function createServer({
       assertCsrf(req);
       const id = decodeId(sendMatch[1]);
       requireAccount(id);
-      const body = await readJsonObject(req);
+      const body = await readOutgoingMessage(req);
       const result = await callService(() =>
         service.sendMessage(id, {
           to: body.to,
@@ -369,7 +386,8 @@ export async function createServer({
           attachments: body.attachments === undefined ? [] : body.attachments,
         }),
       );
-      return sendJson(res, 200, result || { ok: true });
+      if (result?.ok !== true) throw new HttpError(502, '发送结果暂时无法确认。');
+      return sendJson(res, 200, result);
     }
 
     const detailMatch = pathname.match(/^\/api\/accounts\/([^/]+)$/);
@@ -581,7 +599,46 @@ function decodeId(raw) {
   }
 }
 
-function readJsonBody(req) {
+async function readOutgoingMessage(req) {
+  const contentType = req.headers['content-type'] || '';
+  if (!/^multipart\/form-data\s*;/i.test(contentType)) return readJsonObject(req);
+
+  const buffer = await readRequestBody(req);
+  let message, files;
+  try {
+    const form = await new Response(buffer, { headers: { 'Content-Type': contentType } }).formData();
+    message = JSON.parse(form.get('message'));
+    files = form.getAll('attachment');
+  } catch {
+    throw new HttpError(400, '邮件表单格式不正确。');
+  }
+  if (!message || !files.length || files.length !== message.attachmentCount ||
+      files.some(file => typeof file === 'string' || !file.size)) {
+    throw new HttpError(400, '附件为空或数量不匹配，请重新选择附件。');
+  }
+  if (files.length > MAX_ATTACHMENTS) throw new HttpError(400, `最多只能添加 ${MAX_ATTACHMENTS} 个附件。`);
+  if (files.reduce((total, file) => total + file.size, 0) > MAX_ATTACHMENT_TOTAL_BYTES) {
+    throw new HttpError(400, '附件总大小超过 10MB 限制。');
+  }
+  const attachments = await Promise.all(files.map(async file => ({
+    filename: file.name,
+    contentType: file.type,
+    content: Buffer.from(await file.arrayBuffer()),
+  })));
+  return { ...message, attachments };
+}
+
+async function readJsonBody(req) {
+  const buffer = await readRequestBody(req);
+  if (!buffer.length) return {};
+  try {
+    return JSON.parse(buffer.toString('utf8'));
+  } catch {
+    throw new HttpError(400, '请求体不是合法的 JSON。');
+  }
+}
+
+function readRequestBody(req) {
   return new Promise((resolve, reject) => {
     const declared = Number(req.headers['content-length']);
     if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
@@ -613,15 +670,7 @@ function readJsonBody(req) {
     req.on('end', () => {
       if (settled) return;
       settled = true;
-      if (size === 0) {
-        resolve({});
-        return;
-      }
-      try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-      } catch {
-        reject(new HttpError(400, '请求体不是合法的 JSON。'));
-      }
+      resolve(Buffer.concat(chunks, size));
     });
     req.on('error', (error) => fail(error));
   });

@@ -23,7 +23,7 @@ export function parseContact(value) {
 
   if (!raw) return null;
 
-  const wrapped = /^(.*?)\s*<([^<>]+)>\s*$/.exec(raw);
+  const wrapped = /^("(?:[^"\\]|\\.|"")*"\s*|[^"<>@]*)<([^<>]+)>$/.exec(raw);
   if (wrapped) {
     const address = wrapped[2].trim();
     if (!isAddress(address)) return null;
@@ -41,16 +41,44 @@ function isAddress(value) {
 
 function stripQuotes(value) {
   if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
-    return value.slice(1, -1).replace(/""/g, '"');
+    return value.slice(1, -1).replace(/\\(["\\])|""/g, (_, escaped) => escaped || '"');
   }
   return value;
+}
+
+// 引号里的英文逗号和中文分号属于显示名，不能拆成另一个收件人。
+function recipientParts(text) {
+  const value = String(text ?? '');
+  const parts = [];
+  let start = 0;
+  let quoted = false;
+  for (let i = 0; i < value.length; i++) {
+    const char = value[i];
+    if (quoted && char === '\\') i++;
+    else if (char === '"') quoted = !quoted;
+    else if (!quoted && ',;，；\r\n'.includes(char)) {
+      parts.push(value.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(value.slice(start));
+  return parts;
+}
+
+export function validateRecipients(text) {
+  const values = recipientParts(text).map(part => part.trim()).filter(Boolean);
+  const invalid = values.filter(part => {
+    const contact = parseContact(part);
+    return !contact || !/^[^\s@",;，；]+@[^\s@",;，；]+\.[^\s@",;，；]{2,}$/.test(contact.address);
+  });
+  return { value: values.join(', '), invalid };
 }
 
 /** 解析收件人文本（半角/全角逗号、分号或换行分隔），按邮箱去重并保持出现顺序。 */
 export function parseRecipientText(text) {
   const result = [];
   const seen = new Set();
-  for (const part of String(text ?? '').split(/[,;\n，；]+/)) {
+  for (const part of recipientParts(text)) {
     const contact = parseContact(part);
     if (!contact) continue;
     const key = contact.address.toLowerCase();
@@ -64,14 +92,8 @@ export function parseRecipientText(text) {
 /** 拆分收件人输入：返回最后一个分隔符之前的 prefix 与正在输入的 fragment。 */
 export function splitRecipientInput(text) {
   const value = String(text ?? '');
-  const boundary = Math.max(
-    value.lastIndexOf(','),
-    value.lastIndexOf(';'),
-    value.lastIndexOf('\n'),
-    value.lastIndexOf('，'),
-    value.lastIndexOf('；'),
-  );
-  const tail = value.slice(boundary + 1);
+  const tail = recipientParts(value).at(-1);
+  const boundary = value.length - tail.length - 1;
   const leading = /^\s*/.exec(tail)[0];
   return {
     prefix: value.slice(0, boundary + 1) + leading,
@@ -168,8 +190,8 @@ export function formatContact(contact) {
   const parsed = parseContact(contact);
   if (!parsed) return '';
   if (!parsed.name) return parsed.address;
-  const name = /[",;<>]/.test(parsed.name)
-    ? `"${parsed.name.replace(/"/g, '')}"`
+  const name = /["@\\,;，；<>]/.test(parsed.name)
+    ? `"${parsed.name.replace(/["\\]/g, '\\$&')}"`
     : parsed.name;
   return `${name} <${parsed.address}>`;
 }

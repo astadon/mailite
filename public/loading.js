@@ -28,21 +28,30 @@ export function createReaderCache(fetchMessage, { ttl = 60000, capacity = 12 } =
   const entries = new Map();
   let generation = 0;
   const fetchOnce = singleFlight((key, id, options) => fetchMessage(id, options));
+  const keyFor = (id, { folder, uid, allowRemoteImages }) =>
+    JSON.stringify([generation, id, folder, uid, allowRemoteImages]);
+
+  function getCached(id, options, row) {
+    if (!row?.seen) return null;
+    const key = keyFor(id, options);
+    const cached = entries.get(key);
+    if (!cached || cached.expires <= Date.now()) return null;
+    entries.delete(key);
+    entries.set(key, cached);
+    return { ...cached.message, flagged: Boolean(row.flagged) };
+  }
+
   return {
+    getCached,
     clear() {
       generation++;
       entries.clear();
     },
     async read(id, options, row) {
+      const cached = getCached(id, options, row);
+      if (cached) return cached;
       const version = generation;
-      const { folder, uid, allowRemoteImages } = options;
-      const key = JSON.stringify([version, id, folder, uid, allowRemoteImages]);
-      const cached = entries.get(key);
-      if (row?.seen && cached?.expires > Date.now()) {
-        entries.delete(key);
-        entries.set(key, cached);
-        return { ...cached.message, flagged: Boolean(row.flagged) };
-      }
+      const key = keyFor(id, options);
       entries.delete(key);
       const message = await fetchOnce(key, id, options);
       if (generation === version && message.seen &&

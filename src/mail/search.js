@@ -23,3 +23,21 @@ export function searchFilters(params) {
   if (filters.since >= filters.before) throw new MailError(400, '起始日期不能晚于结束日期。');
   return Object.keys(filters).length ? { filters } : {};
 }
+
+// ImapFlow 的普通 SEARCH 返回按 UID 升序去重的数组。仅复制当前页，避免为大文件夹重复排序。
+export function searchWindow(matches, page, pageSize, beforeUid) {
+  let end = Math.max(0, matches.length - (page - 1) * pageSize);
+  if (beforeUid) {
+    // 找到第一个不小于上页边界的 UID，边界本身已删除时也能继续。
+    let left = 0;
+    let right = matches.length;
+    while (left < right) {
+      const mid = Math.floor((left + right) / 2);
+      if (matches[mid] < beforeUid) left = mid + 1;
+      else right = mid;
+    }
+    end = left;
+  }
+  const start = Math.max(0, end - pageSize);
+  return { uids: matches.slice(start, end).reverse(), hasMore: start > 0 };
+}

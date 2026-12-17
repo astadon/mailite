@@ -9,22 +9,40 @@
   </head>
   <body>
     <template id="inbox-search">
-      <form class="inbox-search">
-        <div class="field"><label>主题<input name="subject" maxlength="256" /></label></div>
-        <div class="field"><label>发件人<input name="from" maxlength="256" /></label></div>
-        <div class="field"><label>收件人<input name="to" maxlength="256" /></label></div>
-        <div class="field"><label>收件日期从<input name="since" type="date" /></label></div>
-        <div class="field"><label>至（含当天）<input name="until" type="date" /></label></div>
-        <div class="mail-tools">
-          <label><input type="checkbox" name="unreadOnly" />未读</label>
-          <label><input type="checkbox" name="flaggedOnly" />星标</label>
-          <label><input type="checkbox" name="attachments" />有附件</label>
-          <button type="submit" class="btn primary small">搜索</button>
-        </div>
-      </form>
-      <p class="field-hint" role="status"></p>
-      <div class="inbox-results"></div>
-      <button type="button" class="btn ghost small" hidden>加载更多</button>
+      <div class="modal-overlay search-overlay">
+        <section class="modal search-dialog" role="dialog" aria-modal="true" aria-labelledby="advanced-title">
+          <header class="modal-header">
+            <h2 id="advanced-title">高级搜索</h2>
+            <span class="search-scope"></span>
+            <button class="modal-close" type="button" aria-label="关闭高级搜索"></button>
+          </header>
+          <div class="modal-body">
+            <form class="inbox-search" autocomplete="off">
+              <label class="search-subject">主题<input name="subject" maxlength="256" placeholder="输入主题关键词" data-autofocus /></label>
+              <label>发件人<input name="from" maxlength="256" placeholder="姓名或邮箱地址" /></label>
+              <label>收件人<input name="to" maxlength="256" placeholder="姓名或邮箱地址" /></label>
+              <label>起始日<input name="since" type="date" max="9999-12-30" /></label>
+              <label>结束日<input name="until" type="date" max="9999-12-30" title="包含当天" /></label>
+              <div class="mail-tools">
+                <div class="search-options">
+                  <label><input type="checkbox" name="unreadOnly" /><span>未读</span></label>
+                  <label><input type="checkbox" name="flaggedOnly" /><span>星标</span></label>
+                  <label><input type="checkbox" name="attachments" /><span>有附件</span></label>
+                </div>
+                <div class="search-actions">
+                  <button type="reset" class="mini-btn">重置</button>
+                  <button type="submit" class="btn primary small">搜索</button>
+                </div>
+              </div>
+            </form>
+            <div class="inbox-results" role="group" aria-label="搜索结果" hidden></div>
+            <div class="search-feedback" hidden>
+              <span role="status" aria-live="polite"></span>
+              <button type="button" class="mini-btn search-more" hidden>加载更多</button>
+            </div>
+          </div>
+        </section>
+      </div>
     </template>
     <div class="app" id="app">
       <header class="topbar">
@@ -103,6 +121,10 @@
               <h2>文件夹</h2>
               <span class="section-status" id="folder-status"></span>
             </div>
+            <div class="folder-warning" id="folder-warning" hidden>
+              <span role="status"></span>
+              <button type="button" class="mini-btn" data-action="retry-folders" aria-label="重试加载文件夹">重试</button>
+            </div>
             <ul class="folder-list" id="folder-list"></ul>
           </section>
         </aside>
@@ -120,6 +142,7 @@
               <div class="list-heading-main">
                 <h2 id="folder-title">收件箱</h2>
                 <span class="list-meta" id="list-meta"></span>
+                <span class="batch-count" id="batch-count" role="status"></span>
                 <div class="list-account" id="list-account" hidden>
                   <span class="list-account-badge" id="list-account-badge"></span>
                   <span class="list-account-email" id="list-account-email"></span>
@@ -152,73 +175,72 @@
                 aria-label="将当前文件夹全部标为已读"
               >全部已读</button>
             </div>
-          </div>
-          <div class="batch-bar" id="batch-bar" hidden>
-            <span class="batch-count" id="batch-count"></span>
-            <div class="batch-actions">
-              <button
-                class="icon-btn batch-action"
-                type="button"
-                data-action="batch-read"
-                aria-label="将已选邮件标为已读"
-                title="标为已读"
-              >
-                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M21.2 8.4c.5.4.8 1 .8 1.6v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V10c0-.6.3-1.2.8-1.6l8-6a2 2 0 0 1 2.4 0Z" />
-                  <path d="m22 10-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 10" />
-                </svg>
-              </button>
-              <button
-                class="icon-btn batch-action"
-                type="button"
-                data-action="batch-unread"
-                aria-label="将已选邮件标为未读"
-                title="标为未读"
-              >
-                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z" />
-                  <path d="m22 6-10 7L2 6" />
-                </svg>
-              </button>
-              <button
-                class="icon-btn batch-action"
-                type="button"
-                id="batch-star"
-                data-action="batch-star"
-                aria-label="给已选邮件加星标"
-                title="加星标"
-              >
-                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M12 3l2.7 5.6 6.1.8-4.5 4.2 1.1 6-5.4-3-5.4 3 1.1-6L3.2 9.4l6.1-.8Z" />
-                </svg>
-              </button>
-              <select class="move-select batch-move" id="batch-move" aria-label="移动已选邮件到文件夹"></select>
-              <span class="batch-divider" aria-hidden="true"></span>
-              <button
-                class="icon-btn batch-action danger"
-                type="button"
-                data-action="batch-delete"
-                aria-label="删除已选邮件"
-                title="删除"
-              >
-                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M3 6h18" />
-                  <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" />
-                  <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-                </svg>
-              </button>
-              <button
-                class="icon-btn batch-action"
-                type="button"
-                data-action="batch-clear"
-                aria-label="取消选择"
-                title="取消选择"
-              >
-                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M18 6 6 18" />
-                  <path d="m6 6 12 12" />
-                </svg>
-              </button>
+            <div class="batch-bar" id="batch-bar" role="group" aria-label="批量操作" hidden>
+              <div class="batch-actions">
+                <button
+                  class="icon-btn batch-action"
+                  type="button"
+                  data-action="batch-read"
+                  aria-label="将已选邮件标为已读"
+                  title="标为已读"
+                >
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M21.2 8.4c.5.4.8 1 .8 1.6v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V10c0-.6.3-1.2.8-1.6l8-6a2 2 0 0 1 2.4 0Z" />
+                    <path d="m22 10-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 10" />
+                  </svg>
+                </button>
+                <button
+                  class="icon-btn batch-action"
+                  type="button"
+                  data-action="batch-unread"
+                  aria-label="将已选邮件标为未读"
+                  title="标为未读"
+                >
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z" />
+                    <path d="m22 6-10 7L2 6" />
+                  </svg>
+                </button>
+                <button
+                  class="icon-btn batch-action"
+                  type="button"
+                  id="batch-star"
+                  data-action="batch-star"
+                  aria-label="给已选邮件加星标"
+                  title="加星标"
+                >
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 3l2.7 5.6 6.1.8-4.5 4.2 1.1 6-5.4-3-5.4 3 1.1-6L3.2 9.4l6.1-.8Z" />
+                  </svg>
+                </button>
+                <select class="move-select batch-move" id="batch-move" aria-label="移动已选邮件到文件夹"></select>
+                <span class="batch-divider" aria-hidden="true"></span>
+                <button
+                  class="icon-btn batch-action danger"
+                  type="button"
+                  data-action="batch-delete"
+                  aria-label="删除已选邮件"
+                  title="删除"
+                >
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M3 6h18" />
+                    <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" />
+                    <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+                  </svg>
+                </button>
+                <button
+                  class="icon-btn batch-action"
+                  type="button"
+                  data-action="batch-clear"
+                  aria-label="取消选择"
+                  title="取消选择"
+                >
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M18 6 6 18" />
+                    <path d="m6 6 12 12" />
+                  </svg>
+                </button>
+              </div>
             </div>
           </div>
           <div class="list-status" id="list-status" hidden></div>
@@ -226,14 +248,14 @@
           <div class="state-box" id="list-empty" hidden></div>
           <footer class="load-more" id="load-more" hidden>
             <button class="btn ghost small" id="load-more-btn" type="button" data-action="load-more">加载更多</button>
-            <span class="load-more-status" id="load-more-status"></span>
+            <span class="load-more-status" id="load-more-status" role="status"></span>
           </footer>
         </main>
 
         <section class="reader-pane" id="reader-pane" aria-label="邮件阅读区" aria-live="polite">
           <div class="reader" id="reader">
             <div class="reader-placeholder">
-              <span class="placeholder-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5h14q2 0 2 2v10q0 2-2 2H5q-2 0-2-2V7q0-2 2-2ZM3 7l9 6 9-6"/></svg></span>
+              <span class="placeholder-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5h14q2 0 2 2v10q0 2-2 2H5q-2 0-2-2V7q0-2 2-2ZM3 7l9 6 9-6"/></svg></span>
               <p class="placeholder-title">选择一封邮件开始阅读</p>
               <p class="placeholder-hints"><kbd>C</kbd> 写信 · <kbd>/</kbd> 搜索 · <kbd>?</kbd> 快捷键</p>
             </div>

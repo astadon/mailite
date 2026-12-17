@@ -81,15 +81,19 @@ export function normalizeOutgoingAttachments(attachments = []) {
     if (!attachment || typeof attachment !== 'object') {
       throw new MailError(400, `第 ${index + 1} 个附件格式不正确。`);
     }
-    const contentBase64 = attachment.contentBase64;
-    if (typeof contentBase64 !== 'string' || contentBase64.length === 0) {
-      throw new MailError(400, `第 ${index + 1} 个附件内容为空。`);
+    // 桌面版直接传递文件字节，兼容早期客户端的 Base64 JSON。
+    let content = attachment.content;
+    if (!Buffer.isBuffer(content)) {
+      const encoded = attachment.contentBase64;
+      if (typeof encoded !== 'string' || !encoded.length) {
+        throw new MailError(400, `第 ${index + 1} 个附件内容为空。`);
+      }
+      if (encoded.length > Math.ceil(MAX_ATTACHMENT_TOTAL_BYTES / 3) * 4 + 8) {
+        throw new MailError(400, '附件总大小超过 10MB 限制。');
+      }
+      content = Buffer.from(encoded, 'base64');
     }
-    // 先按 base64 长度做上限预判，避免对超大字符串解码占用内存。
-    if (contentBase64.length > Math.ceil(MAX_ATTACHMENT_TOTAL_BYTES / 3) * 4 + 8) {
-      throw new MailError(400, '附件总大小超过 10MB 限制。');
-    }
-    const content = Buffer.from(contentBase64, 'base64');
+    if (!content.length) throw new MailError(400, `第 ${index + 1} 个附件内容为空。`);
     totalBytes += content.length;
     return {
       filename: sanitizeAttachmentFilename(attachment.filename || `附件${index + 1}`),

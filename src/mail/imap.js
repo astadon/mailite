@@ -5,21 +5,24 @@ import { simpleParser } from 'mailparser';
 
 import { sanitizeMailHtml } from '../security.js';
 import { MailError } from './errors.js';
+import { connectImap } from './imap-connect.js';
+import { searchWindow } from './search.js';
 
 export const IMAP_TIMEOUT_MS = 20000;
 const SNIPPET_FETCH_BYTES = 8192;
 const SNIPPET_MAX_LENGTH = 160;
 const IDLE_CONNECTION_MS = 5 * 60 * 1000;
 
-/** 创建 IMAP 客户端；后续 Task 4 的文件夹/邮件读写可复用该工厂。 */
-export function createImapClient({ host, port, secure, user, pass, timeoutMs = 15000 }) {
+export function createImapClient({ host, port, secure, user, pass, timeoutMs = 15000,
+  connectionTimeout = timeoutMs, servername }) {
   return new ImapFlow({
     host,
+    servername,
     port,
     secure: Boolean(secure),
     auth: { user, pass },
     logger: false,
-    connectionTimeout: timeoutMs,
+    connectionTimeout,
     greetingTimeout: timeoutMs,
     socketTimeout: timeoutMs,
     tls: { rejectUnauthorized: true },
@@ -90,10 +93,9 @@ function scheduleIdleClose(entry) {
 }
 
 function createPoolEntry(account, timeoutMs, key) {
-  const client = createImapClient(accountCredentials(account, timeoutMs));
   const entry = {
     key,
-    client,
+    client: null,
     state: 'connecting',
     active: 0,
     timer: null,
@@ -103,11 +105,11 @@ function createPoolEntry(account, timeoutMs, key) {
     entry.state = 'closed';
     dropPoolEntry(entry);
   };
-  client.on('close', onClosed);
-  client.on('error', onClosed);
-  entry.connecting = client
-    .connect()
-    .then(() => {
+  entry.connecting = connectImap(accountCredentials(account, timeoutMs), createImapClient)
+    .then(client => {
+      entry.client = client;
+      client.on('close', onClosed);
+      client.on('error', onClosed);
       entry.state = 'open';
       return entry;
     })
@@ -158,9 +160,8 @@ async function withImapClient(account, fn, { timeoutMs = IMAP_TIMEOUT_MS, channe
 
 /** 连接 IMAP 并只读打开 INBOX，用于校验账户可用性。 */
 export async function verifyImapConnection({ host, port, secure, user, pass, timeoutMs = 15000 }) {
-  const client = createImapClient({ host, port, secure, user, pass, timeoutMs });
+  const client = await connectImap({ host, port, secure, user, pass, timeoutMs }, createImapClient);
   try {
-    await client.connect();
     const lock = await client.getMailboxLock('INBOX', { readOnly: true });
     lock.release();
   } finally {
@@ -528,26 +529,21 @@ export async function listImapFolders(account, options = {}) {
   );
 }
 
-async function fetchListMessagesByUid(client, uids) {
-  if (!uids.length) return [];
-  const raw = await client.fetchAll(
-    uids,
-    {
-      uid: true,
-      flags: true,
-      envelope: true,
-      internalDate: true,
-      bodyStructure: true,
-      source: { start: 0, maxLength: SNIPPET_FETCH_BYTES },
-    },
-    { uid: true },
-  );
+const LIST_HEADERS = { uid: true, flags: true, envelope: true, internalDate: true, bodyStructure: true };
+
+// 高级搜索只显示邮件头，省去每封最多 8 KiB 的正文前缀和 MIME 解析。
+async function fetchListRows(client, range, { uid, headersOnly, signal }) {
+  signal?.throwIfAborted();
+  const fields = { ...LIST_HEADERS };
+  if (!headersOnly) fields.source = { start: 0, maxLength: SNIPPET_FETCH_BYTES };
+  const raw = await client.fetchAll(range, fields, { uid });
+  signal?.throwIfAborted();
   const messages = raw.map(formatListMessage);
-  await Promise.all(
-    raw.map(async (message, index) => {
+  if (!headersOnly) {
+    await Promise.all(raw.map(async (message, index) => {
       messages[index].snippet = await extractSnippet(message.source);
-    }),
-  );
+    }));
+  }
   return sortByDateDesc(messages);
 }
 
@@ -555,7 +551,7 @@ async function fetchListMessagesByUid(client, uids) {
 export async function fetchFirstPage(client, range, { known = [], validity } = {}) {
   const current = String(client.mailbox.uidValidity || '');
   const reusable = new Set(current && current === validity ? known : []);
-  const headers = { uid: true, flags: true, envelope: true, internalDate: true, bodyStructure: true };
+  const headers = { ...LIST_HEADERS };
   const raw = await client.fetchAll(
     `${range.start}:${range.end}`, reusable.size ? { uid: true, flags: true } : headers, { uid: false },
   );
@@ -569,17 +565,66 @@ export async function fetchFirstPage(client, range, { known = [], validity } = {
   } : byUid.get(m.uid)).filter(Boolean);
 }
 
+// 同一 UIDVALIDITY 下从上页最小 UID 继续。新信到达或前页被删除都不会改变边界。
+export async function fetchListPage(client, request, signal) {
+  signal?.throwIfAborted();
+  const { page, pageSize, search, unreadOnly, flaggedOnly, filters, sync, headerPage } = request;
+  const validity = String(client.mailbox?.uidValidity || '');
+  const boundary = headerPage || request.cursor;
+  const beforeUid = boundary?.beforeUid;
+  if (beforeUid && boundary.validity !== validity) {
+    throw new MailError(409, headerPage ? '文件夹已重建，请重新搜索。' : '文件夹已重建，请重新加载。');
+  }
+  const headersOnly = Boolean(headerPage);
+  const query = buildSearchQuery(search, { unreadOnly, flaggedOnly, filters });
+  const total = toCount(client.mailbox?.exists);
+  let end = total - (page - 1) * pageSize;
+  if (!Object.keys(query).length && beforeUid) {
+    // 优先按锚点序号取一页。边界邮件已被移除时才搜索更早的 UID。
+    const anchor = await client.fetchOne(String(beforeUid), { uid: true }, { uid: true });
+    if (anchor?.seq) end = anchor.seq - 1;
+    else if (beforeUid > 1) query.uid = `1:${beforeUid - 1}`;
+    else end = 0;
+  }
+  if (Object.keys(query).length) {
+    signal?.throwIfAborted();
+    const matches = await client.search(query, { uid: true, strict: true });
+    signal?.throwIfAborted();
+    if (!Array.isArray(matches)) throw new MailError(502, '邮件服务器未返回搜索结果，请重试。');
+    const { uids, hasMore } = searchWindow(matches, page, pageSize, beforeUid);
+    const messages = uids.length ? await fetchListRows(client, uids, { uid: true, headersOnly, signal }) : [];
+    return {
+      messages, page, pageSize, hasMore, total: query.uid ? total : matches.length,
+      validity, nextBeforeUid: uids.at(-1),
+    };
+  }
+
+  const range = calculatePageRange({ pageSize, total: end });
+  if (range.empty) return { messages: [], page, pageSize, hasMore: false, total, validity };
+  if (sync && page === 1 && !headersOnly && !beforeUid) {
+    const messages = await fetchFirstPage(client, range, sync);
+    const nextBeforeUid = messages.length ? Math.min(...messages.map(row => row.uid)) : undefined;
+    return { messages, page, pageSize, validity, nextBeforeUid, hasMore: pageSize < total, total };
+  }
+  const messages = await fetchListRows(client, `${range.start}:${range.end}`, { uid: false, headersOnly, signal });
+  const nextBeforeUid = messages.length ? Math.min(...messages.map(row => row.uid)) : undefined;
+  return {
+    messages, page, pageSize, hasMore: range.start > 1, total,
+    validity, nextBeforeUid,
+  };
+}
+
 /** 分页获取邮件列表；无搜索/筛选时用序号范围，搜索或筛选时用 UID 倒序分页。 */
-export async function listImapMessages(
-  account,
-  { folder, page, pageSize, search, unreadOnly, flaggedOnly, filters, sync },
-  options = {},
-) {
+export async function listImapMessages(account, request, options = {}) {
+  const { folder, sync } = request;
   return withImapClient(
     account,
     async (client) => {
+      // 复用连接上已经发出的命令要正常结束，取消的查询不再占用下一次 FETCH。
+      options.signal?.throwIfAborted();
       const lock = await client.getMailboxLock(folder, { readOnly: true });
       try {
+        options.signal?.throwIfAborted();
         const validity = String(client.mailbox?.uidValidity || '');
         if (sync?.previews) {
           if (sync.validity !== validity) return { previews: [] };
@@ -591,52 +636,7 @@ export async function listImapMessages(
           })));
           return { previews };
         }
-        const term = String(search || '').trim();
-        const onlyUnread = Boolean(unreadOnly);
-        const onlyFlagged = Boolean(flaggedOnly);
-        if (term || onlyUnread || onlyFlagged || filters) {
-          const results = await client.search(
-            buildSearchQuery(term, { unreadOnly: onlyUnread, flaggedOnly: onlyFlagged, filters }),
-            { uid: true },
-          );
-          const uids = Array.isArray(results) ? [...results].sort((a, b) => b - a) : [];
-          const total = uids.length;
-          const start = (page - 1) * pageSize;
-          const pageUids = uids.slice(start, start + pageSize);
-          const messages = await fetchListMessagesByUid(client, pageUids);
-          return { messages, page, pageSize, hasMore: page * pageSize < total, total };
-        }
-
-        const total = toCount(client.mailbox?.exists);
-        const range = calculatePageRange({ page, pageSize, total });
-        if (range.empty) {
-          return { messages: [], page, pageSize, hasMore: false, total };
-        }
-
-        if (sync && page === 1) {
-          const messages = await fetchFirstPage(client, range, sync);
-          return { messages, page, pageSize, validity, hasMore: pageSize < total, total };
-        }
-        const raw = await client.fetchAll(
-          `${range.start}:${range.end}`,
-          {
-            uid: true,
-            flags: true,
-            envelope: true,
-            internalDate: true,
-            bodyStructure: true,
-            source: { start: 0, maxLength: SNIPPET_FETCH_BYTES },
-          },
-          { uid: false },
-        );
-        const messages = raw.map(formatListMessage);
-        await Promise.all(
-          raw.map(async (message, index) => {
-            messages[index].snippet = await extractSnippet(message.source);
-          }),
-        );
-        sortByDateDesc(messages);
-        return { messages, page, pageSize, hasMore: page * pageSize < total, total };
+        return await fetchListPage(client, request, options.signal);
       } finally {
         lock.release();
       }

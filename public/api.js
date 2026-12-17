@@ -53,7 +53,10 @@ export async function request(path, { method = 'GET', body, signal, retry = true
   const headers = { Accept: 'application/json' };
   let payload;
 
-  if (body !== undefined) {
+  if (body instanceof FormData) {
+    // 由浏览器生成 multipart 边界，附件无需在主线程读取和转码。
+    payload = body;
+  } else if (body !== undefined) {
     headers['Content-Type'] = 'application/json';
     payload = JSON.stringify(body);
   }
@@ -128,11 +131,17 @@ export const api = {
     request(`/api/accounts/${encodeURIComponent(id)}/folders${inboxOnly ? '?inboxOnly=1' : ''}`),
 
   /** 邮件列表（unreadOnly 只看未读，flaggedOnly 只看星标） */
-  listMessages: (id, { folder, page, pageSize, search, signal, filters, sync, unreadOnly = false, flaggedOnly = false }) => {
+  listMessages: (id, { folder, page, pageSize, search, signal, filters, sync, headerPage, cursor, unreadOnly = false, flaggedOnly = false }) => {
     const query = new URLSearchParams();
     query.set('folder', folder);
     query.set('page', String(page));
     query.set('pageSize', String(pageSize));
+    if (headerPage) query.set('headersOnly', '1');
+    const boundary = headerPage || cursor;
+    if (boundary?.beforeUid) {
+      query.set('beforeUid', String(boundary.beforeUid));
+      query.set('validity', boundary.validity);
+    }
     if (sync) {
       query.set('fast', '1');
       if (sync.validity) query.set('validity', sync.validity);
@@ -216,8 +225,14 @@ export const api = {
     }),
 
   /** 发送邮件 */
-  sendMessage: (id, payload) =>
-    request(`/api/accounts/${encodeURIComponent(id)}/send`, { method: 'POST', body: payload }),
+  sendMessage: (id, { attachments = [], ...message }) => {
+    const path = `/api/accounts/${encodeURIComponent(id)}/send`;
+    if (!attachments.length) return request(path, { method: 'POST', body: message });
+    const form = new FormData();
+    form.append('message', JSON.stringify({ ...message, attachmentCount: attachments.length }));
+    for (const file of attachments) form.append('attachment', file);
+    return request(path, { method: 'POST', body: form });
+  },
 };
 
 /** 附件下载地址（GET，无需 CSRF）。 */

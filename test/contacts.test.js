@@ -9,6 +9,7 @@ import {
   parseContact,
   parseRecipientText,
   splitRecipientInput,
+  validateRecipients,
 } from '../public/contacts.js';
 
 test('parseContact 解析姓名与邮箱', () => {
@@ -149,4 +150,29 @@ test('applyContact 替换当前片段并保留已输入收件人', () => {
     'bob@example.com, ',
   );
   assert.equal(applyContact('a@b.com', { address: 'bad' }), 'a@b.com');
+});
+
+test('多栏收件人共享引号、换行与中英文分隔符规则', () => {
+  const first = '"Doe, Taylor" <taylor@example.com>';
+  const second = '"陈；林" <lin@example.com>';
+  const text = `${first}；${second}，\r\nteam@example.com, `;
+  assert.deepEqual(validateRecipients(text), {
+    value: `${first}, ${second}, team@example.com`, invalid: [],
+  });
+  assert.deepEqual(parseRecipientText(text).map(item => item.name), ['Doe, Taylor', '陈；林', '']);
+  assert.deepEqual(splitRecipientInput(`${first}, "Chen, Li`), { prefix: `${first}, `, fragment: '"Chen, Li' });
+  assert.equal(formatContact({ name: '陈；林', address: 'lin@example.com' }), second);
+  const quoted = { name: '陈 "Lin", Taylor', address: 'lin@example.com' };
+  assert.deepEqual(parseRecipientText(formatContact(quoted)), [quoted]);
+});
+
+test('地址缺少分隔符、引号未闭合或邮箱不完整时阻止发送', () => {
+  for (const bad of [
+    'missing', 'x@@example.com', 'x@example', 'x@', '"Doe, Taylor <taylor@example.com>',
+    '小林 <lin@example.com> 小陈 <chen@example.com>', 'a@example.com b@example.com',
+    'a@example.com 小陈 <chen@example.com>',
+  ]) {
+    assert.deepEqual(validateRecipients(bad).invalid, [bad], bad);
+  }
+  assert.deepEqual(validateRecipients('  ， ; '), { value: '', invalid: [] });
 });
