@@ -33,8 +33,8 @@
 
 ### macOS 桌面版
 
-1. 从 [GitHub Releases](https://github.com/astadon/mailite/releases/tag/v0.2.5) 下载 DMG 和 `SHA256SUMS.txt`。当前安装包适用于 Apple Silicon，无需安装 Node.js。
-2. 在下载目录运行 `shasum -a 256 -c SHA256SUMS.txt`，确认结果为 `OK`。
+1. 从 [GitHub Releases](https://github.com/astadon/mailite/releases/tag/v0.2.5) 下载 DMG 和同名的 `.sha256` 校验文件。当前安装包适用于 Apple Silicon，无需安装 Node.js。
+2. 在下载目录运行 `shasum -a 256 -c Mailite_0.2.5_aarch64.dmg.sha256`，确认结果为 `OK`。
 3. 打开 DMG，将 Mailite 拖入「应用程序」。
 
 > 当前版本使用本地临时签名，未经 Apple 公证。macOS 可能阻止首次打开。请核对来源和校验值，或选择从源码运行。
