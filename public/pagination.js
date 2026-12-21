@@ -41,3 +41,21 @@ export async function refreshLoadedPages(first, previous, boundary, fetchHeaders
   }
   return { ...current, page, messages: [...rows.values()] };
 }
+
+// 只有首页与原有 UID 连续重叠且数量吻合时才直接合并。
+// 同时发生删除、一次到达超过一页等情况交给 refreshLoadedPages 补齐。
+export function mergeInboxHead(first, state) {
+  const { messages, listCursor, total, page, hasMore } = state;
+  if (!listCursor || first.validity !== listCursor.validity || !first.hasMore) return null;
+  const delta = first.total - total;
+  if (delta < 0 || delta >= first.messages.length) return null;
+  const old = new Set(messages.map(row => row.uid));
+  const highest = messages.reduce((max, row) => Math.max(max, row.uid), 0);
+  const fresh = first.messages.filter(row => !old.has(row.uid));
+  if (fresh.length !== delta || fresh.some(row => row.uid <= highest)) return null;
+  const head = new Set(first.messages.map(row => row.uid));
+  if (messages.some(row => row.uid >= first.nextBeforeUid && !head.has(row.uid))) return null;
+  const merged = [...first.messages, ...messages.filter(row => !head.has(row.uid))];
+  if (merged.length > first.total || hasMore !== (merged.length < first.total)) return null;
+  return { ...first, messages: merged, page, hasMore, nextBeforeUid: listCursor.beforeUid };
+}

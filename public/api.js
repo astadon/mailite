@@ -256,3 +256,43 @@ export function rawMessageUrl(accountId, { folder, uid }) {
   query.set('folder', folder);
   return `/api/accounts/${encodeURIComponent(accountId)}/messages/${encodeURIComponent(uid)}/raw?${query.toString()}`;
 }
+
+// 令牌只放在请求头，不进入 URL 和访问日志。
+export async function watchInboxes(signal, receive) {
+  let retry = 1000;
+  while (!signal.aborted) {
+    let reader;
+    try {
+      const response = await fetch('/api/inbox-events', {
+        signal, headers: { 'X-CSRF-Token': await fetchSession() },
+      });
+      if (response.status === 403) await fetchSession(true);
+      if (!response.ok) throw new ApiError('无法监听收件箱', response.status);
+      reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+      let pending = '';
+      while (!signal.aborted) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        retry = 1000;
+        const lines = (pending + value).split('\n');
+        pending = lines.pop();
+        for (const line of lines) if (line && !signal.aborted) receive(JSON.parse(line));
+      }
+    } catch {
+      // 服务重启或网络中断时仍由定时刷新兜底。
+    } finally {
+      await reader?.cancel().catch(() => {});
+    }
+    if (signal.aborted) return;
+    await new Promise(resolve => {
+      const finish = () => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, retry);
+      signal.addEventListener('abort', finish, { once: true });
+    });
+    retry = Math.min(30000, retry * 2);
+  }
+}

@@ -235,6 +235,11 @@ export class MailService {
     return new MailError(502, '邮件发送失败，请稍后重试。');
   }
 
+  watchInbox(accountId, signal, notify) {
+    const account = this.#requireAccount(accountId);
+    return imapApi.watchImapInbox(account, account.network.timeoutMs || this.#mailTimeoutMs, signal, notify);
+  }
+
   async listFolders(accountId, { inboxOnly = false, signal } = {}) {
     const account = this.#requireAccount(accountId);
     try {

@@ -14,7 +14,7 @@ const SNIPPET_MAX_LENGTH = 160;
 const IDLE_CONNECTION_MS = 5 * 60 * 1000;
 
 export function createImapClient({ host, port, secure, user, pass, timeoutMs = 15000,
-  connectionTimeout = timeoutMs, proxy, servername }) {
+  connectionTimeout = timeoutMs, proxy, servername, watch = false }) {
   return new ImapFlow({
     host,
     servername, proxy,
@@ -25,9 +25,44 @@ export function createImapClient({ host, port, secure, user, pass, timeoutMs = 1
     logger: false,
     connectionTimeout,
     greetingTimeout: timeoutMs,
-    socketTimeout: timeoutMs,
+    socketTimeout: watch ? 360000 : timeoutMs,
+    ...(watch ? { autoIdleDelay: 100, maxIdleTime: 240000 } : {}),
     tls: { rejectUnauthorized: true },
   });
+}
+
+// ImapFlow 在 SELECT/EXAMINE 后自动进入 IDLE，并按 maxIdleTime 续期。
+export async function watchImapInbox(account, timeoutMs, signal, notify) {
+  let client;
+  const stop = () => client?.close();
+  signal.addEventListener('abort', stop, { once: true });
+  try {
+    signal.throwIfAborted();
+    await connectImap(accountCredentials(account, timeoutMs), options => {
+      signal.throwIfAborted();
+      client = createImapClient({ ...options, watch: true });
+      return client;
+    });
+    signal.throwIfAborted();
+    if (!client.capabilities.has('IDLE')) return false;
+    const closed = new Promise(resolve => client.once('close', () => resolve(true)));
+    const box = await client.mailboxOpen('INBOX', { readOnly: true });
+    signal.throwIfAborted();
+    const report = (count, ready) => {
+      if (signal.aborted) return;
+      const pooled = imapPool.get(poolKey(account, 'mail'))?.client;
+      if (pooled) inboxCounts.set(pooled, count);
+      notify(count, ready);
+    };
+    client.on('exists', ({ count, prevCount }) => {
+      if (count > prevCount) report(count, false);
+    });
+    report(box.exists, true);
+    return await closed;
+  } finally {
+    signal.removeEventListener('abort', stop);
+    stop();
+  }
 }
 
 function accountCredentials(account, timeoutMs) {
@@ -44,6 +79,11 @@ function accountCredentials(account, timeoutMs) {
 
 /** 同一账户按用途复用 IMAP 连接，避免每次操作都重新 TCP/TLS 握手与登录。 */
 const imapPool = new Map();
+const inboxCounts = new WeakMap();
+
+function poolKey(account, channel) {
+  return connectionKey(account) + '|' + channel + '|' + JSON.stringify(account.network);
+}
 
 function connectionKey(account) {
   const host = account?.imap?.host || '';
@@ -126,7 +166,7 @@ function createPoolEntry(account, timeoutMs, key) {
 
 async function acquirePoolEntry(account, timeoutMs, channel, signal) {
   signal?.throwIfAborted();
-  const key = connectionKey(account) + '|' + channel + '|' + JSON.stringify(account.network);
+  const key = poolKey(account, channel);
   let entry = imapPool.get(key);
   if (entry && entry.state === 'open' && !entry.client.usable) {
     closePoolEntry(entry);
@@ -701,6 +741,13 @@ export async function listImapMessages(account, request, options = {}) {
             uid: m.uid, snippet: await extractSnippet(m.source),
           })));
           return { previews };
+        }
+        // 监听连接可能先收到 EXISTS，复用的读信连接尚未更新序号上限。
+        if (folder.toUpperCase() === 'INBOX' && request.page === 1 && inboxCounts.has(client)) {
+          const expected = inboxCounts.get(client);
+          inboxCounts.delete(client);
+          if (client.mailbox.exists !== expected) await client.noop();
+          options.signal?.throwIfAborted();
         }
         return await fetchListPage(client, request, options.signal);
       } finally {

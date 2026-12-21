@@ -34,6 +34,7 @@ export function reconcileMessages(list, messages, { create, sync, appendFrom, ke
     return;
   }
 
+  const atTop = keepPosition && list.scrollTop <= 1;
   const anchor = keepPosition && firstVisibleRow(list);
   const existing = new Map();
   const uids = new Set(messages.map(message => message.uid));
@@ -50,6 +51,7 @@ export function reconcileMessages(list, messages, { create, sync, appendFrom, ke
     if (!item || !sameContent(rendered.get(item), message)) {
       const replacement = create(message);
       if (item) {
+        if (anchor && anchor.item === item) anchor.item = replacement;
         item.replaceWith(replacement);
         if (cursor === item) cursor = replacement;
       }
@@ -64,7 +66,8 @@ export function reconcileMessages(list, messages, { create, sync, appendFrom, ke
   }
   list.append(tail);
   // 在列表中段阅读时以首个可见邮件为锚点；顶部用户直接看到新邮件。
-  if (anchor && anchor.item.parentNode === list) {
+  if (atTop) list.scrollTop = 0;
+  else if (anchor && anchor.item.parentNode === list) {
     const offset = anchor.item.getBoundingClientRect().top - list.getBoundingClientRect().top;
     list.scrollTop += offset - anchor.offset;
   }

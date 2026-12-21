@@ -5,7 +5,7 @@ import { createAttachmentPicker } from './compose-attachments.js';
 import { createMailboxCache } from './mailbox-cache.js';
 import { openInboxSearch } from './inbox-search.js';
 import { reconcileMessages } from './message-list.js';
-import { mergePage, resumePage, refreshLoadedPages } from './pagination.js';
+import { mergeInboxHead, mergePage, resumePage, refreshLoadedPages } from './pagination.js';
 import {
   normalizeAddress,
   fromLabel,
@@ -24,7 +24,7 @@ import {
 } from './mail-format.js';
 import { removeAccountData } from './account-data.js';
 import { createReaderCache } from './loading.js';
-import { api, attachmentUrl, initSession, rawMessageUrl } from './api.js';
+import { api, watchInboxes, attachmentUrl, initSession, rawMessageUrl } from './api.js';
 import {
   applyContact,
   matchContacts,
@@ -180,6 +180,74 @@ let draggingAccountId = null;
 const modalStack = [];
 let accountMenu = null;
 let accountMenuAnchor = null;
+
+
+let realtimeAvailable = false;
+let liveController;
+let liveTimer;
+const pendingChanges = new Map();
+let unseenInsertions = 0;
+let hiddenInboxId = null;
+
+function updateNewMailButton(count = 0) {
+  unseenInsertions = count;
+  const button = document.getElementById('new-mail');
+  button.hidden = !count;
+  button.textContent = prefs.language === 'en' ? `↑ ${count} new message${count === 1 ? '' : 's'}` : `↑ ${count} 封新邮件`;
+}
+
+function syncInboxStream(stop = false) {
+  const enabled = !stop && realtimeAvailable && prefs.refresh && state.accounts.length &&
+    (!document.hidden || (prefs.background && notifyEnabled));
+  if (!enabled) {
+    liveController?.abort();
+    liveController = null;
+    clearTimeout(liveTimer);
+    liveTimer = null;
+    pendingChanges.clear();
+    return;
+  }
+  if (liveController) return;
+  liveController = new AbortController();
+  void watchInboxes(liveController.signal, queueInboxChange);
+}
+
+function queueInboxChange(event) {
+  // 同一批 EXISTS 合并一次，连接就绪事件不能覆盖已经收到的新信事件。
+  if (!event.ready || !pendingChanges.has(event.id)) pendingChanges.set(event.id, event);
+  liveTimer ??= setTimeout(flushInboxChanges, 250);
+}
+
+function flushInboxChanges() {
+  liveTimer = null;
+  const background = new Set();
+  for (const [id, event] of pendingChanges) {
+    if (!state.accounts.some(account => account.id === id) || prefs.profiles[id]?.sync === false) {
+      pendingChanges.delete(id);
+      continue;
+    }
+    if (id !== state.currentAccountId) {
+      if (inboxPoll) continue;
+      pendingChanges.delete(id);
+      if (event.ready && Date.now() - (lastSync.get(id) || 0) < 2000) continue;
+      mailboxCache.invalidate(id);
+      background.add(id);
+      continue;
+    }
+    if (state.loadingMessages || state.loadingFolders || flagMutationsInFlight) continue;
+    pendingChanges.delete(id);
+    const inbox = state.currentFolder.toUpperCase() === 'INBOX' && !state.search;
+    if (event.ready && inbox && !state.unreadOnly && !state.flaggedOnly && state.total === event.count) continue;
+    if (inbox && !document.hidden) void loadMessages({ silent: true, live: true });
+    else {
+      if (inbox) hiddenInboxId = id;
+      mailboxCache.invalidate(id);
+    }
+    void loadFolders({ silent: true, live: true });
+  }
+  if (background.size) void pollAccountInboxes(undefined, background);
+  if (pendingChanges.size) liveTimer = setTimeout(flushInboxChanges, 300);
+}
 
 
 init();
@@ -693,6 +761,8 @@ async function loadAccounts({ selectId = null } = {}) {
     const data = await api.listAccounts();
     if (requestId !== accountsRequestId) return;
     state.accounts = Array.isArray(data?.accounts) ? data.accounts : [];
+    realtimeAvailable = data.realtime === true;
+    syncInboxStream();
     // 清理已删除账户的未读缓存，避免留下无主数据。
     const accountIds = new Set(state.accounts.map((account) => account.id));
     for (const id of [...inboxUnreadSnapshot.keys()]) {
@@ -837,7 +907,7 @@ function saveFolderPreference(accountId, folderPath) {
   });
 }
 
-async function loadFolders({ silent = false, notify = true } = {}) {
+async function loadFolders({ silent = false, notify = true, live = false } = {}) {
   const accountId = state.currentAccountId;
   if (!accountId) return;
   foldersController?.abort();
@@ -870,7 +940,7 @@ async function loadFolders({ silent = false, notify = true } = {}) {
     }
     const unread = inboxUnreadCount();
     updateDocumentTitle();
-    if (notify && previousUnread !== null && unread > previousUnread &&
+    if (!live && notify && previousUnread !== null && unread > previousUnread &&
         prefs.profiles[accountId]?.notify !== false && !quietNow(prefs)) {
       toast(`收到 ${unread - previousUnread} 封新邮件`, 'success');
     }
@@ -951,11 +1021,12 @@ async function autoRefresh() {
   autoRefreshInFlight = true;
   lastAutoRefreshAt = Date.now();
   try {
-    const refreshList = visible && state.page === 1 && !state.search;
+    const inbox = state.currentFolder.toUpperCase() === 'INBOX';
+    const refreshList = visible && (inbox || state.page === 1) && !state.search;
     void pollAccountInboxes();
     if (prefs.profiles[state.currentAccountId]?.sync === false) return;
     await Promise.all([
-      refreshList && loadMessages({ page: 1, silent: true }),
+      refreshList && loadMessages({ page: 1, silent: true, live: inbox }),
       loadFolders({ silent: true }),
     ]);
   } finally {
@@ -964,9 +1035,21 @@ async function autoRefresh() {
 }
 
 function startAutoRefresh() {
+  window.addEventListener('pagehide', () => syncInboxStream(true));
+  window.addEventListener('pageshow', () => syncInboxStream());
+  document.getElementById('new-mail').addEventListener('click', () => {
+    els.messageList.scrollTop = 0;
+    updateNewMailButton();
+  });
+  els.messageList.addEventListener('scroll', () => {
+    if (unseenInsertions && els.messageList.scrollTop <= 1) updateNewMailButton();
+  }, { passive: true });
   document.addEventListener('visibilitychange', () => {
+    syncInboxStream();
     if (document.hidden) clearTimeout(seenTimer);
     else {
+      if (hiddenInboxId && liveController) queueInboxChange({ id: hiddenInboxId });
+      hiddenInboxId = null;
       if (waitingToRead && waitingToRead === state.currentMessage) scheduleSeen();
       autoRefresh();
     }
@@ -1033,6 +1116,7 @@ async function initNotifications(storedPreference) {
 }
 
 function updateNotifyButton() {
+  syncInboxStream();
   if (els.notifyBtn.hidden) return;
   els.notifyBtn.classList.toggle('is-on', notifyEnabled);
   els.notifyBtn.setAttribute('aria-pressed', String(notifyEnabled));
@@ -1161,14 +1245,14 @@ function cancelInboxPoll() {
   inboxPoll = null;
 }
 
-function pollAccountInboxes(firstPage) {
+function pollAccountInboxes(firstPage, only) {
   const accounts = state.accounts;
   if (inboxPoll?.accounts === accounts) return inboxPoll.promise;
   cancelInboxPoll();
   const controller = new AbortController();
   const background = account => !controller.signal.aborted && accounts === state.accounts &&
     account.id !== state.currentAccountId && prefs.profiles[account.id]?.sync !== false;
-  const others = accounts.filter(background);
+  const others = accounts.filter(account => background(account) && (!only || only.has(account.id)));
   const ready = [];
   const check = async account => {
     if (!background(account)) return;
@@ -1909,7 +1993,7 @@ async function removeAccount(accountId) {
 
 /* ---------------- 邮件列表 ---------------- */
 
-async function loadMessages({ page = 1, append = false, silent = false, restore = false } = {}) {
+async function loadMessages({ page = 1, append = false, silent = false, restore = false, live = false } = {}) {
   const accountId = state.currentAccountId;
   if (!accountId) return;
 
@@ -1964,18 +2048,21 @@ async function loadMessages({ page = 1, append = false, silent = false, restore 
       return;
     }
     const signal = listController.signal;
-    const data = inPlace && state.page > 1
+    const merged = live && fast && mergeInboxHead(first, state);
+    const refreshRange = (inPlace && (state.page > 1 || state.messages.length > state.pageSize)) || (live && state.messages.length > 0);
+    const data = merged || (refreshRange
       ? await refreshLoadedPages(first, state.messages, state.listCursor, (number, headerPage) => {
           signal.throwIfAborted();
           return api.listMessages(accountId, {
             folder, page: number, pageSize: state.pageSize, signal, headerPage, search, unreadOnly, flaggedOnly, oldest: prefs.oldest,
           });
         }, prefs.oldest)
-      : first;
+      : first);
     if (requestId !== messagesRequestId || accountId !== state.currentAccountId) return;
     lastSync.set(accountId, Date.now());
     // 静默刷新发出后若发生了标志位修改，丢弃这份旧快照。
     if (flagVersion !== flagMutationVersion) {
+      if (live && liveController) queueInboxChange({ id: accountId });
       if (silent) return;
       // 加载期间本地状态已变，旧页可能包含已被移动的邮件。
       return loadMessages({ page: append ? state.nextPage : page, append });
@@ -2003,6 +2090,11 @@ async function loadMessages({ page = 1, append = false, silent = false, restore 
     // 增量同步会复用未变的邮件对象，跳过整页序列化及重复写入最近联系人。
     if (silent && state.total === data.total && state.hasMore === data.hasMore &&
         received.length === state.messages.length && received.every((row, i) => row === state.messages[i])) return;
+    if (live && !prefs.oldest && oldValidity && oldValidity === data.validity && els.messageList.scrollTop > 1) {
+      const highest = state.messages.reduce((max, row) => Math.max(max, row.uid), 0);
+      const count = received.filter(row => row.uid > highest).length;
+      if (count) updateNewMailButton(unseenInsertions + count);
+    } else if (!append && !silent) updateNewMailButton();
     const rows = append ? state.messages : [];
     Object.assign(state, mergePage(rows, received, data, page, state.pageSize));
     rememberMessageContacts(accountId, received);
@@ -2699,6 +2791,7 @@ async function restoreMovedBatch({ accountId, from, to, items, positions }) {
 }
 
 function resetList() {
+  updateNewMailButton();
   state.listCursor = null;
   state.pageError = '';
   state.messages = [];
@@ -5618,6 +5711,7 @@ function applySettings(patch) {
   state.pageSize = prefs.pageSize;
   if ('pane' in patch) els.app.classList.toggle('show-reader', isNarrow() && state.selectedUid != null);
   if ('refresh' in patch) resetRefreshTimer();
+  syncInboxStream();
   if ('profiles' in patch && state.accounts.length) { renderAccounts(); updateListAccount(); }
   if ('badge' in patch) updateDock();
   if (!prefs.position) positions.clear();

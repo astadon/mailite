@@ -1,3 +1,4 @@
+import { createInboxHub } from './mail/inbox-watch.js';
 import { validateSettings } from '../public/preferences.js';
 import fs from 'node:fs/promises';
 import http from 'node:http';
@@ -59,6 +60,7 @@ export async function createServer({
   const configStore = new ConfigStore({ dataDir });
   const service = mailService || createMailService({ configStore });
   const server = http.createServer();
+  const hub = createInboxHub(configStore, service);
   let actualPort = port;
 
   const applySecurityHeaders = (res) => {
@@ -98,7 +100,7 @@ export async function createServer({
 
     if (pathname === '/api/accounts') {
       if (method === 'GET') {
-        return sendJson(res, 200, { accounts: configStore.listAccounts() });
+        return sendJson(res, 200, { accounts: configStore.listAccounts(), realtime: Boolean(service.watchInbox) });
       }
       if (method === 'POST') {
         assertCsrf(req);
@@ -111,6 +113,7 @@ export async function createServer({
           throw new HttpError(400, errorMessage(error, '账户连接验证失败。'));
         }
         const account = configStore.addAccount(normalized.account);
+        hub.sync();
         return sendJson(res, 201, { account });
       }
       throw new HttpError(405, '不支持的请求方法。');
@@ -413,6 +416,7 @@ export async function createServer({
       if (method === 'DELETE') {
         assertCsrf(req);
         if (!configStore.deleteAccount(id)) throw new HttpError(404, '账户不存在。');
+        hub.sync();
         return sendJson(res, 200, { ok: true });
       }
 
@@ -441,6 +445,7 @@ export async function createServer({
         }
 
         const account = configStore.updateAccount(id, update);
+        hub.sync(id);
         if (!account) throw new HttpError(404, '账户不存在。');
         return sendJson(res, 200, { account });
       }
@@ -460,6 +465,10 @@ export async function createServer({
     }
     if (pathname === '/api/session' && method === 'GET') {
       return sendJson(res, 200, { csrfToken });
+    }
+    if (pathname === '/api/inbox-events' && method === 'GET' && service.watchInbox) {
+      assertCsrf(req);
+      return hub.subscribe(req, res);
     }
     if (pathname === '/api/settings/info' && method === 'GET') {
       assertCsrf(req);
@@ -490,6 +499,8 @@ export async function createServer({
           notifications: body.notifications,
           accountOrder: body.accountOrder,
         });
+        if (body.settings) hub.sync(['proxy','host','port','scope','proxyAccounts','ip','timeout','retries']
+          .some(key => key in body.settings));
         return sendJson(res, 200, { preferences });
       }
       throw new HttpError(405, '不支持的请求方法。');
@@ -540,7 +551,7 @@ export async function createServer({
     port: actualPort,
     url: `http://127.0.0.1:${actualPort}`,
     csrfToken,
-    close: () => closeServer(server),
+    close: () => { hub.close(); return closeServer(server); },
   };
 }
 
