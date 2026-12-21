@@ -659,3 +659,18 @@ test('POST 文件夹全部已读校验 CSRF 并调用服务', async (t) => {
   assert.deepEqual(await res.json(), { ok: true, folder: 'Archive' });
   assert.deepEqual(calls, [{ id: account.id, payload: { folder: 'Archive' } }]);
 });
+
+test('设置页保护本地路径，非法偏好不会覆盖已保存字段', async t => {
+  const { instance } = await startServer(t);
+  const info = instance.url + '/api/settings/info';
+  assert.equal((await fetch(info)).status,403);
+  const headers = writeHeaders(instance);
+  const data = await (await fetch(info,{headers})).json();
+  assert.deepEqual(Object.keys(data).sort(),['dataDir','version']);
+  const url = instance.url + '/api/preferences';
+  const put = settings => fetch(url,{method:'PUT',headers,body:JSON.stringify({settings})});
+  assert.equal((await put({theme:'dark',lastFolders:{a:'Receipts'}})).status,200);
+  assert.equal((await put({theme:'light',keys:{j:'k'}})).status,400);
+  const { preferences } = await (await fetch(url)).json();
+  assert.deepEqual(preferences.settings,{theme:'dark',lastFolders:{a:'Receipts'}});
+});

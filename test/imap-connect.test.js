@@ -64,3 +64,26 @@ test('其他服务器使用原域名，Gmail DNS 卡住也受连接时限约束'
     { code: 'CONNECT_TIMEOUT' });
   assert.equal(attempts.length, 1);
 });
+
+test('后台轮询取消后，切入同一账户的前台请求仍可使用正在握手的连接', async t => {
+  const { ImapFlow } = await import('imapflow');
+  const { listImapFolders } = await import('../src/mail/imap.js');
+  const account = { id: 'shared', email: 'test@example.com', imap: { ...gmail, host: 'imap.example.com' } };
+  let connected;
+  const handshake = new Promise(resolve => { connected = resolve; });
+  let closed = false;
+  const connect = t.mock.method(ImapFlow.prototype, 'connect', () => handshake);
+  t.mock.method(ImapFlow.prototype, 'logout', async () => { closed = true; });
+  t.mock.method(ImapFlow.prototype, 'list', async () => {
+    assert.equal(closed, false);
+    return [{ path: 'INBOX', status: { unseen: 7 } }];
+  });
+  const controller = new AbortController();
+  const poll = listImapFolders(account, { inboxOnly: true, signal: controller.signal });
+  controller.abort();
+  await assert.rejects(poll, { name: 'AbortError' });
+  const foreground = listImapFolders(account, { signal: new AbortController().signal });
+  connected();
+  assert.equal((await foreground)[0].unread, 7);
+  assert.equal(connect.mock.callCount(), 1);
+});

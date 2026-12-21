@@ -1,3 +1,4 @@
+import { validateSettings } from '../public/preferences.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -97,6 +98,14 @@ export class ConfigStore {
         parsed.preferences && typeof parsed.preferences === 'object' && !Array.isArray(parsed.preferences)
           ? parsed.preferences
           : {};
+      // 旧版本或损坏的单项偏好不能影响已有账户和其他可用设置。
+      if (parsed.preferences.settings !== undefined) {
+        const valid = {};
+        for (const [key, value] of Object.entries(parsed.preferences.settings || {})) {
+          try { Object.assign(valid, validateSettings({ [key]: value })); } catch { /* 忽略无效项 */ }
+        }
+        parsed.preferences.settings = valid;
+      }
       return parsed;
     } catch {
       // 配置损坏：备份原文件后重建空配置，避免服务无法启动。
@@ -216,22 +225,27 @@ export class ConfigStore {
     return toPublicAccount(found);
   }
 
-  /** 全局偏好设置；目前包含新邮件系统通知开关。 */
+  get dataDir() { return this.#dataDir; }
   getPreferences() {
-    return { ...this.#config.preferences };
+    return structuredClone(this.#config.preferences);
   }
 
   /** 合并式更新偏好设置，只接受已知字段，避免把任意内容写入配置。 */
   updatePreferences(patch = {}) {
+    const next = { ...this.#config.preferences };
+    if (patch.settings !== undefined) {
+      next.settings = { ...next.settings, ...structuredClone(validateSettings(patch.settings)) };
+    }
     if (typeof patch.notifications === 'boolean') {
-      this.#config.preferences.notifications = patch.notifications;
+      next.notifications = patch.notifications;
     }
     if (Array.isArray(patch.accountOrder)) {
-      this.#config.preferences.accountOrder = patch.accountOrder
+      next.accountOrder = patch.accountOrder
         .filter((id) => typeof id === 'string' && id.trim())
         .slice(0, 200);
     }
-    this.#writeConfig(this.#config);
+    this.#writeConfig({ ...this.#config, preferences: next });
+    this.#config.preferences = next;
     return this.getPreferences();
   }
 

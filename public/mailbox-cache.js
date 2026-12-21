@@ -1,7 +1,7 @@
 import { singleFlight } from './loading.js';
 
 // 仅缓存未筛选的第一页，搜索、未读、星标和分页沿用完整查询。
-export function createMailboxCache(api, now = Date.now) {
+export function createMailboxCache(api, now = Date.now, ttl = 300_000) {
   const pages = new Map();
   const directory = new Map();
   const versions = new Map();
@@ -10,7 +10,7 @@ export function createMailboxCache(api, now = Date.now) {
   function read(id, folder, pageSize) {
     const key = keyOf(id, folder, pageSize);
     const page = pages.get(key);
-    if (page && now() - page.time < 300_000) return page.data;
+    if (page && now() - page.time < ttl) return page.data;
     pages.delete(key);
   }
 
@@ -63,6 +63,7 @@ export function createMailboxCache(api, now = Date.now) {
   });
 
   return {
+    bytes: () => new Blob([JSON.stringify([...pages.values(), ...directory.values()])]).size - 2,
     read, invalidate, updateFlags,
     updateInboxUnread(id, unread) {
       // 后台 STATUS 只更新收件箱，不延长其他目录的有效期。

@@ -11,13 +11,14 @@ function canTryNext(error) {
     ['ENETUNREACH', 'EHOSTUNREACH', 'ECONNREFUSED', 'ETIMEDOUT', 'EADDRNOTAVAIL'].includes(error.code));
 }
 
-async function gmailAddresses(host, timeoutMs, resolve) {
+async function preferredAddresses(host, timeoutMs, resolve, family) {
   let timer;
   try {
     const records = await Promise.race([
       resolve(host, { all: true }),
       new Promise((_, reject) => { timer = setTimeout(() => reject(timeoutError()), timeoutMs); }),
     ]);
+    if (family) records.sort((a,b) => Number(b.family === family) - Number(a.family === family));
     const unique = [...new Set(records.map(record => record.address))];
     // 双栈时给另一地址族一次机会。只有 IPv4 时也能切换到第二个地址。
     const alternate = records.find(record => record.family !== records[0].family);
@@ -31,8 +32,14 @@ export async function connectImap(options, createClient, resolve = lookup) {
   const { host, timeoutMs } = options;
   const deadline = performance.now() + timeoutMs;
   const gmail = host === 'imap.gmail.com' && options.secure && options.port === 993;
-  const addresses = gmail ? await gmailAddresses(host, timeoutMs, resolve) : [];
+  const family = options.ip === 'ipv4' ? 4 : options.ip === 'ipv6' ? 6 : 0;
+  const addresses = !options.proxy && (gmail || family) ? await preferredAddresses(host, timeoutMs, resolve, family) : [];
   if (!addresses.length) addresses.push(host);
+  if (options.retries != null) {
+    const pool = addresses.slice();
+    addresses.length = 0;
+    for (let i = 0; i <= options.retries; i++) addresses.push(pool[i % pool.length]);
+  }
   for (const [index, address] of addresses.entries()) {
     const remaining = Math.ceil(deadline - performance.now());
     if (remaining <= 0) throw timeoutError();

@@ -24,6 +24,15 @@ struct ServerState {
 }
 
 #[tauri::command]
+fn set_unread_badge(window: tauri::WebviewWindow, count: i64) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    window.set_badge_count((count > 0).then_some(count)).map_err(|e| e.to_string())?;
+    #[cfg(not(target_os = "macos"))]
+    let _ = (window, count);
+    Ok(())
+}
+
+#[tauri::command]
 fn list_accounts(state: State<'_, AppState>) -> Result<Vec<PublicAccount>, String> {
     let store = state
         .store
@@ -220,7 +229,7 @@ pub fn run() {
         .manage(AppState {
             store: Mutex::new(store),
         })
-        .invoke_handler(tauri::generate_handler![list_accounts])
+        .invoke_handler(tauri::generate_handler![list_accounts, set_unread_badge])
         .setup(|app| {
             let port = pick_port();
             let child = spawn_server(app.handle(), port)

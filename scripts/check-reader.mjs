@@ -140,6 +140,55 @@ try {
   assert.equal(requests.includes(2), false);
   assert.equal(await page.locator('.reader-placeholder svg').count(), 1);
   assert.equal(await page.locator('#reader').getAttribute('aria-busy'), null);
+  // 部分通知模板根据视口高度切换留白，自动调整 iframe 高度时会反复跨过断点。
+  const samples = await page.evaluate(async () => {
+    const { renderHtmlBody } = await import('/mail-body.js');
+    const host = document.querySelector('#reader');
+    const article = document.createElement('article');
+    article.className = 'reader-article';
+    host.replaceChildren(article);
+    const release = renderHtmlBody(article, `
+      <style>.notice{height:480px;background:#f6f8fa}
+      @media(max-height:600px){.notice{height:720px}}</style>
+      <table width="100%"><tr><td align="center"><div class="notice">完成设置</div>
+      <a href="https://example.com/">管理通知</a></td></tr></table>`, '');
+    const el = article.querySelector('iframe');
+    const frames = [];
+    for (let i = 0; i < 20; i++) {
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      const link = el.contentDocument.querySelector('a').getBoundingClientRect();
+      frames.push([el.clientWidth, el.clientHeight, Math.round(link.bottom)]);
+    }
+    release();
+    return frames;
+  });
+  assert.equal(new Set(samples.slice(6).map(String)).size, 1, JSON.stringify(samples));
+  assert(samples.every(([,height,bottom]) => bottom <= height + 1));
+  console.log('响应式通知模板连续帧尺寸稳定', samples.at(-1));
+  // 同一封通知内混排透明底、白底、品牌色按钮，并在不重载邮件时切换系统主题。
+  await page.emulateMedia({ colorScheme: 'light' });
+  await page.evaluate(async () => {
+    const { renderHtmlBody } = await import('/mail-body.js');
+    const host = document.querySelector('#reader');
+    host.replaceChildren();
+    renderHtmlBody(host, `
+      <table><tr><td style="color:#292929">账户通知
+      <ul><li style="color:#292929!important">设备列表</li></ul>
+      <a style="color:#1657ad">管理设备</a>
+      <div style="background:#fff"><span>白底说明</span></div>
+      <a style="background:#1457cb;color:white">完成设置</a>
+      </td></tr></table>`, '', {dark:null});
+  });
+  for (const mode of ['dark','light','dark']) {
+    await page.emulateMedia({ colorScheme: mode });
+    const expected = mode === 'dark' ? 'rgb(230, 234, 242)' : 'rgb(41, 41, 41)';
+    await page.waitForFunction(color => getComputedStyle(document.querySelector('.mail-html').contentDocument.querySelector('li')).color === color, expected);
+    const colors = await page.locator('.mail-html').evaluate(el =>
+      Array.from(el.contentDocument.querySelectorAll('td,li,a,span'), node => getComputedStyle(node).color));
+    assert.deepEqual(colors,[expected,expected,mode === 'dark' ? 'rgb(138, 180, 255)' : 'rgb(22, 87, 173)',
+      'rgb(41, 41, 41)','rgb(255, 255, 255)']);
+  }
+  console.log('深浅色切换、深灰正文、列表、链接、嵌套白底与按钮对比度通过。');
   assert.deepEqual(errors, []);
 } finally {
   await browser.close();

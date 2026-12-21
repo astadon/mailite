@@ -1,9 +1,10 @@
+import { networkFor } from './network.js';
 import { verifyImapConnection } from './imap.js';
 import * as imapApi from './imap.js';
 import { verifySmtpConnection, sendPlainMail } from './smtp.js';
 import { MailError, safeErrorMessage } from './errors.js';
 
-export const DEFAULT_TIMEOUT_MS = 15000;
+export const DEFAULT_TIMEOUT_MS = 20000;
 export const MAIL_TIMEOUT_MS = 20000;
 const DEFAULT_PAGE_SIZE = 20;
 const MAX_PAGE_SIZE = 50;
@@ -150,26 +151,28 @@ export class MailService {
       throw new Error('账户信息不完整，无法验证连接。');
     }
 
-    const credentials = { user: account.email, pass: account.secret, timeoutMs: this.#timeoutMs };
+    const network = networkFor(account, this.#configStore?.getPreferences?.().settings);
+    const timeoutMs = network.timeoutMs || this.#timeoutMs;
+    const credentials = { ...network, user: account.email, pass: account.secret, timeoutMs };
     try {
-      await withTimeout(this.#imapVerify({ ...account.imap, ...credentials }), this.#timeoutMs, 'IMAP');
+      await withTimeout(this.#imapVerify({ ...account.imap, ...credentials }), timeoutMs, 'IMAP');
     } catch (error) {
-      throw new Error(this.#describeError(error, 'IMAP', account));
+      throw new Error(this.#describeError(error, 'IMAP', account, timeoutMs));
     }
 
     try {
-      await withTimeout(this.#smtpVerify({ ...account.smtp, ...credentials }), this.#timeoutMs, 'SMTP');
+      await withTimeout(this.#smtpVerify({ ...account.smtp, ...credentials }), timeoutMs, 'SMTP');
     } catch (error) {
-      throw new Error(this.#describeError(error, 'SMTP', account));
+      throw new Error(this.#describeError(error, 'SMTP', account, timeoutMs));
     }
 
     return { ok: true };
   }
 
-  #describeError(error, stage, account) {
+  #describeError(error, stage, account, timeoutMs) {
     const hint = PROVIDER_HINTS[account.provider] || PROVIDER_HINTS.custom;
     if (isTimeoutError(error)) {
-      const seconds = Math.round(this.#timeoutMs / 1000);
+      const seconds = Math.round(timeoutMs / 1000);
       return `${stage} 连接超时（${seconds} 秒），请检查网络或服务器设置。`;
     }
     if (isAuthError(error)) {
@@ -188,13 +191,13 @@ export class MailService {
     }
     const account = this.#configStore.getAccountWithSecret(accountId);
     if (!account) throw new MailError(404, '账户不存在。');
-    return account;
+    return { ...account, network: networkFor(account, this.#configStore.getPreferences?.().settings) };
   }
 
   #mapImapError(error, action, account) {
     if (error instanceof MailError) return error;
     if (isTimeoutError(error)) {
-      const seconds = Math.round(this.#mailTimeoutMs / 1000);
+      const seconds = Math.round((account?.network?.timeoutMs || this.#mailTimeoutMs) / 1000);
       const hint = account?.provider === 'gmail'
         ? '请检查网络能否连接 imap.gmail.com:993。'
         : '请检查网络或服务器设置。';
@@ -235,7 +238,7 @@ export class MailService {
   async listFolders(accountId, { inboxOnly = false, signal } = {}) {
     const account = this.#requireAccount(accountId);
     try {
-      return await this.#imap.listFolders(account, { timeoutMs: this.#mailTimeoutMs, inboxOnly, signal });
+      return await this.#imap.listFolders(account, { timeoutMs: account.network.timeoutMs || this.#mailTimeoutMs, inboxOnly, signal });
     } catch (error) {
       if (signal?.aborted) throw error;
       throw this.#mapImapError(error, '获取文件夹', account);
@@ -249,6 +252,7 @@ export class MailService {
       folder: normalizeFolder(folder),
       page: normalizeInteger(page, 1, '页码'),
       pageSize: normalizeInteger(pageSize, DEFAULT_PAGE_SIZE, '每页数量'),
+      ...(request.oldest ? { oldest: true } : {}),
       ...(filters ? { filters } : {}),
       search: typeof search === 'string' ? search.trim() : '',
       unreadOnly: unreadOnly === true,
@@ -277,22 +281,23 @@ export class MailService {
       throw new MailError(400, `每页数量必须在 1-${MAX_PAGE_SIZE} 之间。`);
     }
     try {
-      return await this.#imap.listMessages(account, normalized, { timeoutMs: this.#mailTimeoutMs, signal });
+      return await this.#imap.listMessages(account, normalized, { timeoutMs: account.network.timeoutMs || this.#mailTimeoutMs, signal });
     } catch (error) {
       if (signal?.aborted) throw error;
       throw this.#mapImapError(error, '获取邮件列表', account);
     }
   }
 
-  async getMessage(accountId, { folder, uid, allowRemoteImages = false } = {}) {
+  async getMessage(accountId, { folder, uid, peek = false, allowRemoteImages = false } = {}) {
     const account = this.#requireAccount(accountId);
     const normalized = {
       folder: normalizeFolder(folder),
       uid: normalizeUid(uid),
+      ...(peek ? { peek: true } : {}),
       allowRemoteImages: Boolean(allowRemoteImages),
     };
     try {
-      return await this.#imap.getMessage(account, normalized, { timeoutMs: this.#mailTimeoutMs });
+      return await this.#imap.getMessage(account, normalized, { timeoutMs: account.network.timeoutMs || this.#mailTimeoutMs });
     } catch (error) {
       throw this.#mapImapError(error, '读取邮件', account);
     }
@@ -305,7 +310,7 @@ export class MailService {
       uid: normalizeUid(uid),
     };
     try {
-      return await this.#imap.getRawMessage(account, normalized, { timeoutMs: this.#mailTimeoutMs });
+      return await this.#imap.getRawMessage(account, normalized, { timeoutMs: account.network.timeoutMs || this.#mailTimeoutMs });
     } catch (error) {
       throw this.#mapImapError(error, '下载邮件原文', account);
     }
@@ -323,7 +328,7 @@ export class MailService {
       throw new MailError(400, '请指定要修改的邮件状态。');
     }
     try {
-      return await this.#imap.setFlags(account, normalized, { timeoutMs: this.#mailTimeoutMs });
+      return await this.#imap.setFlags(account, normalized, { timeoutMs: account.network.timeoutMs || this.#mailTimeoutMs });
     } catch (error) {
       throw this.#mapImapError(error, '修改邮件状态', account);
     }
@@ -341,7 +346,7 @@ export class MailService {
       throw new MailError(400, '请指定要修改的邮件状态。');
     }
     try {
-      return await this.#imap.setFlagsBatch(account, normalized, { timeoutMs: this.#mailTimeoutMs });
+      return await this.#imap.setFlagsBatch(account, normalized, { timeoutMs: account.network.timeoutMs || this.#mailTimeoutMs });
     } catch (error) {
       throw this.#mapImapError(error, '批量修改邮件状态', account);
     }
@@ -355,7 +360,7 @@ export class MailService {
       permanent: Boolean(permanent),
     };
     try {
-      return await this.#imap.deleteMessage(account, normalized, { timeoutMs: this.#mailTimeoutMs });
+      return await this.#imap.deleteMessage(account, normalized, { timeoutMs: account.network.timeoutMs || this.#mailTimeoutMs });
     } catch (error) {
       throw this.#mapImapError(error, '删除邮件', account);
     }
@@ -369,7 +374,7 @@ export class MailService {
       permanent: Boolean(permanent),
     };
     try {
-      return await this.#imap.deleteMessages(account, normalized, { timeoutMs: this.#mailTimeoutMs });
+      return await this.#imap.deleteMessages(account, normalized, { timeoutMs: account.network.timeoutMs || this.#mailTimeoutMs });
     } catch (error) {
       throw this.#mapImapError(error, '批量删除邮件', account);
     }
@@ -388,7 +393,7 @@ export class MailService {
       throw new MailError(400, '邮件已在该文件夹中。');
     }
     try {
-      return await this.#imap.moveMessages(account, normalized, { timeoutMs: this.#mailTimeoutMs });
+      return await this.#imap.moveMessages(account, normalized, { timeoutMs: account.network.timeoutMs || this.#mailTimeoutMs });
     } catch (error) {
       throw this.#mapImapError(error, '批量移动邮件', account);
     }
@@ -399,7 +404,7 @@ export class MailService {
     const normalizedFolder = normalizeFolder(folder);
     try {
       return await this.#imap.markFolderRead(account, { folder: normalizedFolder }, {
-        timeoutMs: this.#mailTimeoutMs,
+        timeoutMs: account.network.timeoutMs || this.#mailTimeoutMs,
       });
     } catch (error) {
       throw this.#mapImapError(error, '标记已读', account);
@@ -419,7 +424,7 @@ export class MailService {
       throw new MailError(400, '邮件已在该文件夹中。');
     }
     try {
-      return await this.#imap.moveMessage(account, normalized, { timeoutMs: this.#mailTimeoutMs });
+      return await this.#imap.moveMessage(account, normalized, { timeoutMs: account.network.timeoutMs || this.#mailTimeoutMs });
     } catch (error) {
       throw this.#mapImapError(error, '移动邮件', account);
     }
@@ -433,7 +438,7 @@ export class MailService {
       index: normalizeAttachmentIndex(index),
     };
     try {
-      return await this.#imap.downloadAttachment(account, normalized, { timeoutMs: this.#mailTimeoutMs });
+      return await this.#imap.downloadAttachment(account, normalized, { timeoutMs: account.network.timeoutMs || this.#mailTimeoutMs });
     } catch (error) {
       throw this.#mapImapError(error, '下载附件', account);
     }
@@ -464,7 +469,7 @@ export class MailService {
           text: normalizedText,
           attachments,
         },
-        { timeoutMs: this.#mailTimeoutMs },
+        { timeoutMs: account.network.timeoutMs || this.#mailTimeoutMs },
       );
     } catch (error) {
       throw this.#mapSmtpError(error, account);

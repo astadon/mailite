@@ -49,7 +49,7 @@ export async function initSession() {
   }
 }
 
-export async function request(path, { method = 'GET', body, signal, retry = true } = {}) {
+export async function request(path, { method = 'GET', body, signal, retry = true, protectedRead = false } = {}) {
   const headers = { Accept: 'application/json' };
   let payload;
 
@@ -62,7 +62,7 @@ export async function request(path, { method = 'GET', body, signal, retry = true
   }
 
   const isWrite = method !== 'GET' && method !== 'HEAD';
-  if (isWrite) {
+  if (isWrite || protectedRead) {
     headers['X-CSRF-Token'] = await fetchSession();
   }
 
@@ -92,9 +92,9 @@ export async function request(path, { method = 'GET', body, signal, retry = true
         ? data.error
         : `请求失败（HTTP ${response.status}），请稍后重试。`;
 
-    if (isWrite && retry && response.status === 403 && /CSRF/i.test(message)) {
+    if ((isWrite || protectedRead) && retry && response.status === 403 && /CSRF/i.test(message)) {
       await fetchSession(true);
-      return request(path, { method, body, signal, retry: false });
+      return request(path, { method, body, signal, protectedRead, retry: false });
     }
 
     throw new ApiError(message, response.status);
@@ -105,6 +105,7 @@ export async function request(path, { method = 'GET', body, signal, retry = true
 
 export const api = {
   /** 全局偏好设置（新邮件系统通知开关等） */
+  settingsInfo: () => request('/api/settings/info', { protectedRead: true }),
   getPreferences: () => request('/api/preferences'),
 
   /** 更新全局偏好设置 */
@@ -134,11 +135,12 @@ export const api = {
     request(`/api/accounts/${encodeURIComponent(id)}/folders${inboxOnly ? '?inboxOnly=1' : ''}`, { signal }),
 
   /** 邮件列表（unreadOnly 只看未读，flaggedOnly 只看星标） */
-  listMessages: (id, { folder, page, pageSize, search, signal, filters, sync, headerPage, cursor, unreadOnly = false, flaggedOnly = false }) => {
+  listMessages: (id, { folder, page, pageSize, search, signal, oldest, filters, sync, headerPage, cursor, unreadOnly = false, flaggedOnly = false }) => {
     const query = new URLSearchParams();
     query.set('folder', folder);
     query.set('page', String(page));
     query.set('pageSize', String(pageSize));
+    if (oldest) query.set('oldest','1');
     if (headerPage) query.set('headersOnly', '1');
     const boundary = headerPage || cursor;
     if (boundary?.beforeUid) {
@@ -161,9 +163,10 @@ export const api = {
   },
 
   /** 邮件详情（allowRemoteImages 为真时放行远程图片） */
-  getMessage: (id, { folder, uid, allowRemoteImages = false }) => {
+  getMessage: (id, { folder, uid, peek, allowRemoteImages = false }) => {
     const query = new URLSearchParams();
     query.set('folder', folder);
+    if (peek) query.set('peek', '1');
     if (allowRemoteImages) query.set('allowRemoteImages', '1');
     return request(
       `/api/accounts/${encodeURIComponent(id)}/messages/${encodeURIComponent(uid)}?${query.toString()}`,

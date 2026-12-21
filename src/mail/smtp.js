@@ -1,3 +1,4 @@
+import socks from 'socks';
 import nodemailer from 'nodemailer';
 
 import { sanitizeAttachmentFilename } from '../security.js';
@@ -15,9 +16,10 @@ export function createSmtpTransport({
   user,
   pass,
   timeoutMs = 15000,
-  localAddress,
+  localAddress, proxy,
 }) {
-  return nodemailer.createTransport({
+  const transport = nodemailer.createTransport({
+    proxy,
     host,
     port,
     secure: Boolean(secure),
@@ -28,6 +30,8 @@ export function createSmtpTransport({
     tls: { rejectUnauthorized: true },
     ...(localAddress ? { localAddress } : {}),
   });
+  if (proxy?.startsWith('socks')) transport.set('proxy_socks_module', socks);
+  return transport;
 }
 
 /**
@@ -54,14 +58,19 @@ async function verifyOnce(options) {
 }
 
 /** 校验 SMTP 登录是否可用；优先使用默认网络，连接失败时回退到 IPv4。 */
-export async function verifySmtpConnection({ host, port, secure, user, pass, timeoutMs = 15000 }) {
-  const base = { host, port, secure, user, pass, timeoutMs };
-  try {
-    await verifyOnce(base);
-  } catch (error) {
-    if (!shouldRetrySmtpWithIPv4(error)) throw error;
-    await verifyOnce({ ...base, localAddress: '0.0.0.0' });
+async function connectWithFallback(base, operation) {
+  const { retries = 1, ip = 'auto', proxy } = base;
+  for (let i = 0; ; i++) {
+    const v6 = ip === 'ipv6' ? i % 2 === 0 : ip === 'ipv4' && i % 2 === 1;
+    const localAddress = proxy || (!i && ip === 'auto') ? undefined : v6 ? '::' : '0.0.0.0';
+    try { return await operation({ ...base, localAddress }); }
+    catch (error) {
+      if (i >= retries || !shouldRetrySmtpWithIPv4(error) || /CERT|TLS_CERT/.test(error.code)) throw error;
+    }
   }
+}
+export async function verifySmtpConnection(options) {
+  return connectWithFallback(options, verifyOnce);
 }
 
 /**
@@ -124,6 +133,7 @@ export async function sendPlainMail(account, { to, cc, bcc, subject, text, attac
   const timeoutMs = options.timeoutMs || SMTP_TIMEOUT_MS;
   const normalizedAttachments = normalizeOutgoingAttachments(attachments);
   const transportOptions = {
+    ...account.network,
     host: account.smtp.host,
     port: account.smtp.port,
     secure: account.smtp.secure,
@@ -154,11 +164,5 @@ export async function sendPlainMail(account, { to, cc, bcc, subject, text, attac
     }
   };
 
-  try {
-    return await sendOnce(transportOptions);
-  } catch (error) {
-    if (!shouldRetrySmtpWithIPv4(error)) throw error;
-    // 连接阶段失败（例如 IPv6 被重置）时用 IPv4 重试，此时尚未发送邮件正文。
-    return await sendOnce({ ...transportOptions, localAddress: '0.0.0.0' });
-  }
+  return connectWithFallback(transportOptions, sendOnce);
 }

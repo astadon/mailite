@@ -152,3 +152,18 @@ test('普通收件箱、未读和星标列表跨页保持 UID 边界，删除锚
     }
   }
 });
+
+test('最早优先使用序号读取，翻页时即使锚点删除也不会漏信', async () => {
+  const ids = [2,4,6,8,10];
+  const { client,requests } = mailbox(ids);
+  const options = { ...page, oldest:true };
+  const first = await fetchListPage(client,options);
+  assert.equal(requests[0].range,'1:2');
+  assert.equal(first.nextBeforeUid,4);
+  ids.splice(1,1);
+  const second = await fetchListPage(client,nextPage(first,options));
+  assert.deepEqual(second.messages.map(m=>m.uid).sort(),[6,8]);
+  const last = await fetchListPage(client,nextPage(second,options));
+  assert.deepEqual(last.messages.map(m=>m.uid),[10]);
+  assert.equal(last.hasMore,false);
+});

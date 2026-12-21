@@ -3,12 +3,11 @@ import {
   displaySubject, fillHighlightedText, formatFullTime, formatListTime, fromLabel, joinAddresses,
 } from './mail-format.js';
 
-const PAGE_SIZE = 20;
 // 附件标记来自邮件结构，连续空页时限制每次扫描量，避免长时间占用 IMAP 连接。
 const MAX_SCAN_PAGES = 3;
 
 export function openInboxSearch({
-  accountId, folder, folderTitle, outgoing, showModal, closeModal, openResult,
+  accountId, folder, folderTitle, outgoing, showModal, closeModal, openResult, pageSize = 20, oldest = false,
   createSvgIcon, createPaperclipIcon, starPath,
 }) {
   const overlay = document.getElementById('inbox-search').content.firstElementChild.cloneNode(true);
@@ -111,7 +110,7 @@ export function openInboxSearch({
       for (let i = 0; i < MAX_SCAN_PAGES; i++) {
         showStatus(attachments.checked ? `正在查找附件 · 已检查 ${run.rows.size} 封` : '正在搜索…', { loading: true });
         const data = await api.listMessages(accountId, {
-          folder, page: run.page, pageSize: PAGE_SIZE, filters: run.filters, headerPage: run.cursor,
+          folder, page: run.page, pageSize, oldest, filters: run.filters, headerPage: run.cursor,
           signal: run.controller.signal, unreadOnly: !!run.filters.unreadOnly, flaggedOnly: !!run.filters.flaggedOnly,
         });
         if (active !== run) return;
@@ -122,7 +121,7 @@ export function openInboxSearch({
           added.push(message);
         }
         appendRows(added);
-        run.hasMore = data.hasMore ?? (run.page * PAGE_SIZE < data.total);
+        run.hasMore = data.hasMore ?? (run.page * pageSize < data.total);
         run.cursor = data.validity && data.nextBeforeUid
           ? { beforeUid: data.nextBeforeUid, validity: data.validity } : {};
         run.page++;

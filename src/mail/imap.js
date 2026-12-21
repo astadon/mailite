@@ -14,14 +14,14 @@ const SNIPPET_MAX_LENGTH = 160;
 const IDLE_CONNECTION_MS = 5 * 60 * 1000;
 
 export function createImapClient({ host, port, secure, user, pass, timeoutMs = 15000,
-  connectionTimeout = timeoutMs, servername }) {
+  connectionTimeout = timeoutMs, proxy, servername }) {
   return new ImapFlow({
     host,
-    servername,
+    servername, proxy,
     port,
     secure: Boolean(secure),
     auth: { user, pass },
-    ...(host === 'imap.163.com' ? { clientInfo: { name: 'Mailite', vendor: 'Mailite' } } : {}),
+    ...((servername || host) === 'imap.163.com' ? { clientInfo: { name: 'Mailite', vendor: 'Mailite' } } : {}),
     logger: false,
     connectionTimeout,
     greetingTimeout: timeoutMs,
@@ -32,6 +32,7 @@ export function createImapClient({ host, port, secure, user, pass, timeoutMs = 1
 
 function accountCredentials(account, timeoutMs) {
   return {
+    ...account.network,
     host: account.imap.host,
     port: account.imap.port,
     secure: account.imap.secure,
@@ -112,6 +113,7 @@ function createPoolEntry(account, timeoutMs, key) {
       client.on('close', onClosed);
       client.on('error', onClosed);
       entry.state = 'open';
+      if (entry.active === 0) closePoolEntry(entry);
       return entry;
     })
     .catch((error) => {
@@ -124,7 +126,7 @@ function createPoolEntry(account, timeoutMs, key) {
 
 async function acquirePoolEntry(account, timeoutMs, channel, signal) {
   signal?.throwIfAborted();
-  const key = connectionKey(account) + '|' + channel;
+  const key = connectionKey(account) + '|' + channel + '|' + JSON.stringify(account.network);
   let entry = imapPool.get(key);
   if (entry && entry.state === 'open' && !entry.client.usable) {
     closePoolEntry(entry);
@@ -138,29 +140,18 @@ async function acquirePoolEntry(account, timeoutMs, channel, signal) {
     entry = createPoolEntry(account, timeoutMs, key);
     imapPool.set(key, entry);
   }
-  let ready;
+  // 握手中的等待者也持有连接。旧轮询取消时不能登出前台正在等待的连接。
+  clearTimeout(entry.timer);
+  entry.timer = null;
+  entry.active++;
   try {
-    ready = entry.state === 'connecting'
-      ? await waitForConnection(entry.connecting, signal)
-      : entry;
+    if (entry.state === 'connecting') await waitForConnection(entry.connecting, signal);
+    signal?.throwIfAborted();
+    return entry;
   } catch (error) {
-    if (signal?.aborted && entry.state === 'connecting') {
-      // 取消发生在 TCP/TLS 握手期间时，连接完成后立即进入空闲回收，
-      // 避免切换账号留下没有使用者的连接池条目。
-      entry.connecting.then((connected) => {
-        if (connected.active === 0) closePoolEntry(connected);
-      }).catch(() => {});
-    }
+    releasePoolEntry(entry);
     throw error;
   }
-  if (signal?.aborted) {
-    if (ready.active === 0 && ready.state === 'open') closePoolEntry(ready);
-    signal.throwIfAborted();
-  }
-  clearTimeout(ready.timer);
-  ready.timer = null;
-  ready.active += 1;
-  return ready;
 }
 
 function waitForConnection(connecting, signal) {
@@ -198,8 +189,8 @@ async function withImapClient(account, fn, { timeoutMs = IMAP_TIMEOUT_MS, channe
 }
 
 /** 连接 IMAP 并只读打开 INBOX，用于校验账户可用性。 */
-export async function verifyImapConnection({ host, port, secure, user, pass, timeoutMs = 15000 }) {
-  const client = await connectImap({ host, port, secure, user, pass, timeoutMs }, createImapClient);
+export async function verifyImapConnection({ timeoutMs = 15000, ...options }) {
+  const client = await connectImap({ ...options, timeoutMs }, createImapClient);
   try {
     const lock = await client.getMailboxLock('INBOX', { readOnly: true });
     lock.release();
@@ -625,6 +616,34 @@ export async function fetchListPage(client, request, signal) {
   const headersOnly = Boolean(headerPage);
   const query = buildSearchQuery(search, { unreadOnly, flaggedOnly, filters });
   const total = toCount(client.mailbox?.exists);
+  if (request.oldest) {
+    // 普通收件箱按序号取一页，避免每次翻页都下载整个邮箱的 UID。
+    if (!Object.keys(query).length) {
+      const anchor = beforeUid && await client.fetchOne(String(beforeUid), { uid: true }, { uid: true });
+      signal?.throwIfAborted();
+      if (!beforeUid || anchor?.seq) {
+        const start = beforeUid ? anchor.seq + 1 : (page - 1) * pageSize + 1;
+        const end = Math.min(total, start + pageSize - 1);
+        const messages = start <= end
+          ? await fetchListRows(client, `${start}:${end}`, { uid: false, headersOnly, signal }) : [];
+        return { messages: messages.reverse(), page, pageSize, total, validity, hasMore: end < total,
+          nextBeforeUid: messages.length ? Math.max(...messages.map(row => row.uid)) : undefined };
+      }
+    }
+    // 筛选结果或已删除的边界按 UID 继续。
+    const matches = await client.search(Object.keys(query).length ? query : { all: true }, { uid: true, strict: true });
+    signal?.throwIfAborted();
+    if (!Array.isArray(matches)) throw new MailError(502, '服务器未返回搜索结果');
+    let start = (page - 1) * pageSize;
+    if (beforeUid) {
+      start = matches.findIndex(uid => uid > beforeUid);
+      if (start < 0) start = matches.length;
+    }
+    const uids = matches.slice(start, start + pageSize);
+    const messages = uids.length ? await fetchListRows(client, uids, { uid: true, headersOnly, signal }) : [];
+    return { messages: messages.reverse(), page, pageSize, total: matches.length, validity,
+      hasMore: start + pageSize < matches.length, nextBeforeUid: uids.at(-1) };
+  }
   let end = total - (page - 1) * pageSize;
   if (!Object.keys(query).length && beforeUid) {
     // 优先按锚点序号取一页。边界邮件已被移除时才搜索更早的 UID。
@@ -741,7 +760,7 @@ function attachmentMetadata(parsed) {
 }
 
 /** 获取整封邮件详情，将未读邮件标记为已读，并用 security 层消毒 HTML。 */
-export async function fetchImapMessage(account, { folder, uid, allowRemoteImages = false }, options = {}) {
+export async function fetchImapMessage(account, { folder, uid, peek = false, allowRemoteImages = false }, options = {}) {
   return withImapClient(
     account,
     async (client) => {
@@ -756,7 +775,7 @@ export async function fetchImapMessage(account, { folder, uid, allowRemoteImages
         });
         let seen = Boolean(raw.flags?.has('\\Seen'));
         const flagged = Boolean(raw.flags?.has('\\Flagged'));
-        if (!seen) {
+        if (!seen && !peek) {
           try {
             await client.messageFlagsAdd(String(uid), ['\\Seen'], { uid: true, silent: true });
             seen = true;

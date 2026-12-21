@@ -42,6 +42,7 @@ export function createReaderCache(fetchMessage, { ttl = 60000, capacity = 12 } =
   }
 
   return {
+    bytes: () => new Blob([JSON.stringify([...entries.values()])]).size - 2,
     getCached,
     clear() {
       generation++;
@@ -54,7 +55,7 @@ export function createReaderCache(fetchMessage, { ttl = 60000, capacity = 12 } =
       const key = keyFor(id, options);
       entries.delete(key);
       const message = await fetchOnce(key, id, options);
-      if (generation === version && message.seen &&
+      if (ttl && generation === version && message.seen &&
           (message.html?.length || 0) + (message.text?.length || 0) <= 512 * 1024) {
         entries.set(key, { message: { ...message }, expires: Date.now() + ttl });
         if (entries.size > capacity) entries.delete(entries.keys().next().value);

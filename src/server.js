@@ -1,3 +1,4 @@
+import { validateSettings } from '../public/preferences.js';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
@@ -185,7 +186,7 @@ export async function createServer({
         const result = await callService(() =>
           service.listMessages(id, {
             folder, page, pageSize, search, unreadOnly, flaggedOnly,
-            ...searchFilters(params), ...(sync ? { sync } : {}), ...paging,
+            ...(params.get('oldest') === '1' ? { oldest: true } : {}), ...searchFilters(params), ...(sync ? { sync } : {}), ...paging,
           }, { signal: controller.signal }),
         );
         if (!controller.signal.aborted) return sendJson(res, 200, result);
@@ -380,7 +381,7 @@ export async function createServer({
       const allowRemoteImages = ['1', 'true', 'yes'].includes(
         String(requestUrl.searchParams.get('allowRemoteImages') || '').toLowerCase(),
       );
-      const message = await callService(() => service.getMessage(id, { folder, uid, allowRemoteImages }));
+      const message = await callService(() => service.getMessage(id, { folder, uid, allowRemoteImages, ...(requestUrl.searchParams.get('peek') === '1' ? { peek: true } : {}) }));
       return sendJson(res, 200, message);
     }
 
@@ -460,6 +461,10 @@ export async function createServer({
     if (pathname === '/api/session' && method === 'GET') {
       return sendJson(res, 200, { csrfToken });
     }
+    if (pathname === '/api/settings/info' && method === 'GET') {
+      assertCsrf(req);
+      return sendJson(res, 200, { dataDir: configStore.dataDir, version: packageInfo.version });
+    }
     if (pathname === '/api/preferences') {
       if (method === 'GET') {
         return sendJson(res, 200, { preferences: configStore.getPreferences() });
@@ -477,7 +482,11 @@ export async function createServer({
         ) {
           throw new HttpError(400, '账户排序格式不正确。');
         }
+        if (body.settings !== undefined) {
+          try { validateSettings(body.settings); } catch (error) { throw new HttpError(400, error.message); }
+        }
         const preferences = configStore.updatePreferences({
+          settings: body.settings,
           notifications: body.notifications,
           accountOrder: body.accountOrder,
         });
