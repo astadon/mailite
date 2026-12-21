@@ -16,6 +16,7 @@ class MailTimeoutError extends Error {
 }
 
 const PROVIDER_HINTS = {
+  '163': '登录网易 163 邮箱网页版，在「设置 → POP3/SMTP/IMAP」中开启 IMAP/SMTP 服务，生成客户端授权码。',
   qq: 'QQ 邮箱请先在网页版「设置 → 账户」中开启 IMAP/SMTP 服务，并使用系统生成的授权码（不是 QQ 登录密码）。',
   gmail: 'Gmail 请先开启两步验证，再在 Google 账户「安全性 → 应用专用密码」中生成 16 位密码。',
   custom: '请确认服务器地址、端口、加密方式与账号密码正确，并确认服务商已开启 IMAP/SMTP。',
@@ -231,11 +232,12 @@ export class MailService {
     return new MailError(502, '邮件发送失败，请稍后重试。');
   }
 
-  async listFolders(accountId, { inboxOnly = false } = {}) {
+  async listFolders(accountId, { inboxOnly = false, signal } = {}) {
     const account = this.#requireAccount(accountId);
     try {
-      return await this.#imap.listFolders(account, { timeoutMs: this.#mailTimeoutMs, inboxOnly });
+      return await this.#imap.listFolders(account, { timeoutMs: this.#mailTimeoutMs, inboxOnly, signal });
     } catch (error) {
+      if (signal?.aborted) throw error;
       throw this.#mapImapError(error, '获取文件夹', account);
     }
   }

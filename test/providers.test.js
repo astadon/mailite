@@ -128,3 +128,12 @@ test('未知服务商与缺失凭据被拒绝', () => {
   assert.equal(normalizeAccountInput({ provider: 'qq', email: 'a@qq.com' }).ok, false);
   assert.equal(normalizeAccountInput(null).ok, false);
 });
+
+test('网易 163 使用固定 TLS 服务器并检查邮箱后缀', () => {
+  const input = { provider: '163', email: 'demo' + '@163.com', secret: 'test-only' };
+  const result = normalizeAccountInput({ ...input, imap: { host: 'other.example.com' } });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.account.imap, { host: 'imap.163.com', port: 993, secure: true });
+  assert.deepEqual(result.account.smtp, { host: 'smtp.163.com', port: 465, secure: true });
+  assert.equal(normalizeAccountInput({ ...input, email: 'demo@example.com' }).ok, false);
+});

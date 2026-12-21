@@ -26,13 +26,14 @@ export function renderHtmlBody(container, html, fallbackText) {
     doc.open();
     doc.write(buildMailDocument(html));
     doc.close();
-    wireMailLinks(doc);
+    // WebKit 禁止沙箱文档执行点击监听器。保留原生链接，由桌面导航代理处理。
     let lastWidth = 0;
     let lastHeight = 0;
     const resize = () => {
       frame = null;
       if (controller.signal.aborted || !iframe.isConnected || !doc.body) return;
       // 文档根节点的 scrollHeight 不会小于旧视口高度。直接测量正文，窗口变宽后也能收缩。
+      fitWideMailContent(doc);
       const height = Math.max(80, doc.body.scrollHeight);
       const width = doc.body.clientWidth;
       if (height === lastHeight && width === lastWidth) return;
@@ -138,6 +139,35 @@ function relativeLuminance({ r, g, b }) {
   return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b);
 }
 
+/**
+ * 营销邮件经常使用 600/640px 固定宽度表格。Gmail 会在窄窗口中将其压到
+ * 阅读区宽度，桌面端也会保留原始宽度。只有检测到实际溢出时才改写，避免
+ * 破坏原邮件在宽屏下的布局。
+ */
+function fitWideMailContent(doc) {
+  const body = doc.body;
+  if (!body) return;
+  const available = body.clientWidth;
+  if (!available) return;
+  for (const element of body.querySelectorAll('table, img, pre, figure')) {
+    const width = element.getBoundingClientRect().width;
+    if (width > available + 2) {
+      if (!element.dataset.mailOriginalWidth) {
+        element.dataset.mailOriginalWidth = element.style.width;
+        element.dataset.mailOriginalMaxWidth = element.style.maxWidth;
+      }
+      element.style.maxWidth = '100%';
+      if (element.tagName === 'TABLE') element.style.width = '100%';
+      continue;
+    }
+    if (element.dataset.mailOriginalWidth === undefined) continue;
+    element.style.width = element.dataset.mailOriginalWidth;
+    element.style.maxWidth = element.dataset.mailOriginalMaxWidth;
+    delete element.dataset.mailOriginalWidth;
+    delete element.dataset.mailOriginalMaxWidth;
+  }
+}
+
 /** 纯文本正文：保留换行，并把 http(s) 链接渲染为可点击链接。 */
 export function renderPlainTextBody(container, text) {
   const pre = document.createElement('pre');
@@ -157,35 +187,23 @@ export function renderPlainTextBody(container, text) {
   container.append(pre);
 }
 
-/** HTML 正文中的 http(s) 链接改在新标签页打开，避免阅读区被导航离开。 */
-function wireMailLinks(doc) {
-  doc.addEventListener('click', (event) => {
-    const anchor = event.target && typeof event.target.closest === 'function'
-      ? event.target.closest('a[href]')
-      : null;
-    if (!anchor) return;
-    const href = anchor.getAttribute('href') || '';
-    if (!/^https?:\/\//i.test(href)) return;
-    event.preventDefault();
-    window.open(href, '_blank', 'noopener,noreferrer');
-  });
-}
-
 function buildMailDocument(html) {
-  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><style>
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><style>
 html,body{margin:0;padding:0;background:transparent;}
 /* 纵向滚动由外层阅读区负责，避免内层滚动条反复改变换行宽度。 */
 html{overflow-y:hidden;}
-body{display:flow-root;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;font-size:14.5px;line-height:1.7;color:#1d2431;word-break:break-word;overflow-wrap:anywhere;}
-img{max-width:100%!important;height:auto;}
+body{display:flow-root;min-width:0;max-width:100%;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;font-size:14.5px;line-height:1.7;color:#1d2431;overflow-wrap:break-word;}
+img{max-width:100%;height:auto;}
 img.mail-image.is-pending{background-color:#eef1f6;border-radius:4px;}
-table{max-width:100%;border-collapse:collapse;}
-pre{white-space:pre-wrap;word-break:break-word;}
+/* 仅在邮件超出阅读区时缩放，保留邮件自己的间距、边框与表格布局。 */
+table{max-width:100%;}
+td,th{overflow-wrap:break-word;}
+pre{white-space:pre-wrap;overflow-wrap:break-word;}
 @media (max-width:600px){
-  html,body{width:100%!important;overflow-x:hidden!important;}
-  /* 固定宽度排版的邮件在窄屏下改为流式，避免正文被横向裁切。 */
-  table{width:100%!important;max-width:100%!important;}
-  td{word-break:break-word!important;overflow-wrap:anywhere!important;}
+  html,body{width:100%!important;max-width:100%!important;overflow-x:hidden!important;}
+  table{max-width:100%!important;}
+  img{max-width:100%!important;height:auto!important;}
+  td,th{overflow-wrap:anywhere;}
 }
 a{color:#2563eb;}
 blockquote{margin:8px 0;padding-left:12px;border-left:3px solid #d6dbe5;color:#5a6377;}

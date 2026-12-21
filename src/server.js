@@ -135,8 +135,23 @@ export async function createServer({
       if (method !== 'GET') throw new HttpError(405, '不支持的请求方法。');
       const id = decodeId(foldersMatch[1]);
       requireAccount(id);
-      const folders = await callService(() => service.listFolders(id, { inboxOnly: requestUrl.searchParams.get('inboxOnly') === '1' }));
-      return sendJson(res, 200, { folders });
+      const controller = new AbortController();
+      const cancel = () => controller.abort();
+      req.once('aborted', cancel);
+      res.once('close', cancel);
+      try {
+        const folders = await callService(() => service.listFolders(id, {
+          inboxOnly: requestUrl.searchParams.get('inboxOnly') === '1',
+          signal: controller.signal,
+        }));
+        if (!controller.signal.aborted) return sendJson(res, 200, { folders });
+      } catch (error) {
+        if (!controller.signal.aborted) throw error;
+      } finally {
+        req.off('aborted', cancel);
+        res.off('close', cancel);
+      }
+      return;
     }
 
     const messagesMatch = pathname.match(/^\/api\/accounts\/([^/]+)\/messages$/);

@@ -51,9 +51,8 @@ fn server_ready(port: u16) -> bool {
         Err(_) => return false,
     };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
-    let request = format!(
-        "GET /api/health HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-    );
+    let request =
+        format!("GET /api/health HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     if stream.write_all(request.as_bytes()).is_err() {
         return false;
     }
@@ -132,27 +131,55 @@ fn spawn_server(app: &tauri::AppHandle, port: u16) -> Result<Child, String> {
         .map_err(|error| format!("启动本地服务失败：{error}"))
 }
 
-/// 邮件里的外部链接改用系统默认浏览器打开，避免在主窗口内跳转。
-fn open_external(url: &tauri::Url) {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = Command::new("open").arg(url.as_str()).spawn();
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if matches!(url.scheme(), "http" | "https" | "mailto") {
-            let _ = Command::new("explorer.exe").arg(url.as_str()).spawn();
+fn external_allowed(url: &tauri::Url) -> bool {
+    match url.scheme() {
+        "http" | "https" => {
+            url.host().is_some() && url.username().is_empty() && url.password().is_none()
         }
+        "mailto" => {
+            !url.path().to_ascii_lowercase().contains("%0a")
+                && !url.path().to_ascii_lowercase().contains("%0d")
+        }
+        _ => false,
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let _ = Command::new("xdg-open").arg(url.as_str()).spawn();
+}
+
+fn local_navigation(url: &tauri::Url, port: u16) -> bool {
+    url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && url.port() == Some(port)
+}
+
+// WKWebView 可能先调用导航策略，再决定是否创建窗口。拒绝外部导航时立即交给系统。
+fn open_external(app: &tauri::AppHandle, url: &tauri::Url) {
+    if !external_allowed(url) {
+        return;
     }
+    let app = app.clone();
+    let url = url.to_string();
+    std::thread::spawn(move || {
+        #[cfg(target_os = "macos")]
+        let opener = "/usr/bin/open";
+        #[cfg(target_os = "windows")]
+        let opener = "explorer.exe";
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let opener = "xdg-open";
+        let result = Command::new(opener).arg(&url).status();
+        if !matches!(result, Ok(status) if status.success()) {
+            if let Some(window) = app.get_webview_window("main") {
+                if let Ok(value) = serde_json::to_string(&url) {
+                    let _ = window.eval(format!(
+                        "window.dispatchEvent(new CustomEvent('mailite-link-failed', {{detail: {value}}}))"
+                    ));
+                }
+            }
+        }
+    });
 }
 
 fn create_main_window(app: &tauri::AppHandle, port: u16) -> Result<(), String> {
     let url = tauri::Url::parse(&format!("http://127.0.0.1:{port}/"))
         .map_err(|error| format!("本地服务地址不合法：{error}"))?;
+    let navigation_app = app.clone();
+    let popup_app = app.clone();
     WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
         .title("轻邮 Mailite")
         .inner_size(1280.0, 820.0)
@@ -160,12 +187,15 @@ fn create_main_window(app: &tauri::AppHandle, port: u16) -> Result<(), String> {
         // 让 WebView 将文件拖放交给页面处理，写信窗口才能收到原始文件。
         .disable_drag_drop_handler()
         // 主窗口只允许停留或跳转到本机服务，外部链接交给系统浏览器。
-        .on_navigation(|target| {
-            target.scheme() == "http"
-                && matches!(target.host_str(), Some("127.0.0.1") | Some("localhost"))
+        .on_navigation(move |target| {
+            if local_navigation(target, port) {
+                return true;
+            }
+            open_external(&navigation_app, target);
+            false
         })
-        .on_new_window(|target, _features| {
-            open_external(&target);
+        .on_new_window(move |target, _features| {
+            open_external(&popup_app, &target);
             tauri::webview::NewWindowResponse::Deny
         })
         .build()
@@ -244,4 +274,34 @@ pub fn run() {
         }
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    #[test]
+    fn restrict_navigation_and_preserve_signed_links() {
+        let local = tauri::Url::parse("http://127.0.0.1:3789/").unwrap();
+        assert!(local_navigation(&local, 3789));
+        assert!(!local_navigation(&local, 3790));
+        for value in [
+            "https://example.com/stop?a=x%2By&b=2#confirm",
+            "http://example.com/",
+            "mailto:stop@example.com?subject=unsubscribe",
+        ] {
+            let url = tauri::Url::parse(value).unwrap();
+            assert!(external_allowed(&url));
+            assert!(!local_navigation(&url, 3789));
+            assert_eq!(url.as_str(), value);
+        }
+        for value in [
+            "file:///tmp/test",
+            "javascript:void(0)",
+            "data:text/plain,test",
+            "mailto:a%0ab",
+        ] {
+            assert!(!external_allowed(&tauri::Url::parse(value).unwrap()));
+        }
+    }
 }

@@ -749,6 +749,12 @@ a {
   letter-spacing: 0.02em;
 }
 
+.provider-badge.netease, .provider-logo.netease {
+  background: linear-gradient(145deg, #ef454b, #bd1429);
+  letter-spacing: -.04em;
+}
+.provider-badge-sm.netease { font-size: 7px; }
+
 .provider-badge.qq {
   background: linear-gradient(135deg, #2f7cf6, #19b3e6);
 }
@@ -2251,7 +2257,7 @@ body:not(:has(:focus-visible)) .message-row.is-active:not(.is-open),
 }
 
 .onboarding-inner {
-  max-width: 880px;
+  max-width: 1080px;
   margin: 0 auto;
   padding: 54px 24px 60px;
 }
@@ -2277,7 +2283,7 @@ body:not(:has(:focus-visible)) .message-row.is-active:not(.is-open),
 
 .onboarding-cards {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
   gap: 18px;
 }
 

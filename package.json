@@ -14,7 +14,7 @@
     "tauri:build": "npm run desktop:build",
     "desktop:windows": "node scripts/build-desktop.mjs --windows",
     "desktop:build": "node scripts/build-desktop.mjs",
-    "test:ui": "node scripts/check-ui.mjs && node scripts/check-list.mjs && node scripts/check-reader.mjs && node scripts/check-compose.mjs && node scripts/check-search.mjs"
+    "test:ui": "node scripts/check-ui.mjs && node scripts/check-list.mjs && node scripts/check-reader.mjs && node scripts/check-compose.mjs && node scripts/check-search.mjs && node scripts/check-links.mjs"
   },
   "dependencies": {
     "imapflow": "^2.12.4",

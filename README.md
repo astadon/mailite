@@ -8,13 +8,13 @@
 <h1 align="center">轻邮 Mailite</h1>
 
 <p align="center">
-  在一个窗口里收发 Gmail、QQ 邮箱和其他 IMAP 邮箱的邮件。<br>
+  在一个窗口里收发 Gmail、QQ 邮箱、网易 163 邮箱和其他 IMAP 邮箱的邮件。<br>
   轻邮在你的电脑上运行，直接连接邮箱服务商，无需注册额外账号。
 </p>
 
 <p align="center">
   <strong><a href="https://github.com/astadon/mailite/releases/download/v0.2.5/Mailite_0.2.5_x64-setup.exe">下载 Windows 版 · x64</a></strong>
-  &nbsp; · &nbsp; <strong><a href="https://github.com/astadon/mailite/releases/download/v0.2.4/Mailite_0.2.4_aarch64.dmg">下载 macOS 版 · Apple Silicon</a></strong>
+  &nbsp; · &nbsp; <strong><a href="https://github.com/astadon/mailite/releases/download/v0.2.5/Mailite_0.2.5_aarch64.dmg">下载 macOS 版 · Apple Silicon</a></strong>
   &nbsp; · &nbsp; <a href="https://github.com/astadon/mailite/releases">版本记录</a>
   &nbsp; · &nbsp; <a href="docs/guide.md">使用与开发指南</a>
   &nbsp; · &nbsp; <a href="LICENSE">MIT License</a>
@@ -33,7 +33,7 @@
 
 ### macOS 桌面版
 
-1. 从 [GitHub Releases](https://github.com/astadon/mailite/releases/tag/v0.2.4) 下载 DMG 和 `SHA256SUMS.txt`。当前安装包适用于 Apple Silicon，无需安装 Node.js。
+1. 从 [GitHub Releases](https://github.com/astadon/mailite/releases/tag/v0.2.5) 下载 DMG 和 `SHA256SUMS.txt`。当前安装包适用于 Apple Silicon，无需安装 Node.js。
 2. 在下载目录运行 `shasum -a 256 -c SHA256SUMS.txt`，确认结果为 `OK`。
 3. 打开 DMG，将 Mailite 拖入「应用程序」。
 
@@ -65,6 +65,7 @@ npm start
 | 邮箱 | 所需凭据 | 配置帮助 |
 | --- | --- | --- |
 | Gmail | 开启两步验证后生成的应用专用密码 | [创建应用专用密码](https://myaccount.google.com/apppasswords) |
+| 网易 163 邮箱 | 开启 IMAP/SMTP 后生成的客户端授权码 | [配置步骤](docs/guide.md#配置网易-163-邮箱) |
 | QQ 邮箱 | 在网页版设置中开启 IMAP/SMTP 后生成的授权码 | [配置步骤](docs/guide.md#配置-qq-邮箱) |
 | 自定义邮箱 | 服务商提供的凭据、IMAP 和 SMTP 主机、端口及加密设置 | [账户设置](docs/guide.md#1-添加与编辑账户) |
 

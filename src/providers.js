@@ -8,6 +8,13 @@ export const PROVIDER_PRESETS = {
     smtp: { host: 'smtp.qq.com', port: 465, secure: true },
     secretHint: 'QQ 邮箱需在网页版「设置 → 账户」中开启 IMAP/SMTP 服务，并使用系统生成的授权码（不是 QQ 密码）。',
   },
+  '163': {
+    id: '163',
+    label: '网易 163 邮箱',
+    imap: { host: 'imap.163.com', port: 993, secure: true },
+    smtp: { host: 'smtp.163.com', port: 465, secure: true },
+    secretHint: '登录网易 163 邮箱网页版，在「设置 → POP3/SMTP/IMAP」中开启 IMAP/SMTP 服务，生成客户端授权码。',
+  },
   gmail: {
     id: 'gmail',
     label: 'Gmail',
@@ -115,6 +122,9 @@ export function normalizeAccountInput(input) {
     return { ok: false, error: '邮箱地址格式不正确。' };
   }
 
+  if (provider === '163' && !/^[^@]+@163\.com$/i.test(email)) {
+    return { ok: false, error: '请填写以 @163.com 结尾的完整邮箱地址。' };
+  }
   const secret = typeof input.secret === 'string' ? input.secret.trim() : '';
   if (!secret) {
     return { ok: false, error: '请填写授权码或密码。' };

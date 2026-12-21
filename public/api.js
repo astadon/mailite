@@ -69,7 +69,10 @@ export async function request(path, { method = 'GET', body, signal, retry = true
   let response;
   try {
     response = await fetch(path, { method, headers, signal, body: payload });
-  } catch {
+  } catch (error) {
+    // 账号切换、搜索和后台轮询会主动取消旧请求。保留 AbortError，
+    // 让调用方安静地丢弃它，而不是显示“无法连接本地服务”。
+    if (error?.name === 'AbortError') throw error;
     throw new ApiError('无法连接本地服务，请确认 Mailite 仍在运行。', 0);
   }
 
@@ -91,7 +94,7 @@ export async function request(path, { method = 'GET', body, signal, retry = true
 
     if (isWrite && retry && response.status === 403 && /CSRF/i.test(message)) {
       await fetchSession(true);
-      return request(path, { method, body, retry: false });
+      return request(path, { method, body, signal, retry: false });
     }
 
     throw new ApiError(message, response.status);
@@ -127,8 +130,8 @@ export const api = {
   deleteAccount: (id) => request(`/api/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   /** 文件夹列表 */
-  listFolders: (id, inboxOnly = false) =>
-    request(`/api/accounts/${encodeURIComponent(id)}/folders${inboxOnly ? '?inboxOnly=1' : ''}`),
+  listFolders: (id, inboxOnly = false, signal) =>
+    request(`/api/accounts/${encodeURIComponent(id)}/folders${inboxOnly ? '?inboxOnly=1' : ''}`, { signal }),
 
   /** 邮件列表（unreadOnly 只看未读，flaggedOnly 只看星标） */
   listMessages: (id, { folder, page, pageSize, search, signal, filters, sync, headerPage, cursor, unreadOnly = false, flaggedOnly = false }) => {

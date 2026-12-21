@@ -195,10 +195,9 @@ try {
   await accountC.click();
   await page.locator('.folder-btn[data-path="INBOX"]').waitFor();
   await page.locator('.account-main[data-id="a"]').click();
-  const slowResponse = page.waitForResponse(res => res.url().includes('/c/folders?inboxOnly=1'));
+  // 账户切换会主动取消旧的后台状态请求。让模拟服务收尾，确认迟到结果不会覆盖徽标。
   holdSlow = false;
   releaseSlow();
-  await (await slowResponse).finished();
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   assert.ok(await accountC.locator('.account-unread').isHidden());
   // 用两封邮件验证阅读、勾选和键盘定位互不覆盖。

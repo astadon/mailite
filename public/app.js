@@ -43,6 +43,15 @@ const PROVIDERS = {
     secretPlaceholder: 'QQ 邮箱授权码（不是 QQ 密码）',
     hint: '请先在 QQ 邮箱网页版「设置 → 账户」中开启 IMAP/SMTP 服务，并使用系统生成的授权码。',
   },
+  '163': {
+    label: '网易 163 邮箱',
+    badge: '163',
+    imap: { host: 'imap.163.com', port: 993, secure: true },
+    smtp: { host: 'smtp.163.com', port: 465, secure: true },
+    secretLabel: '客户端授权码',
+    secretPlaceholder: '网易邮箱授权码（非登录密码）',
+    hint: '登录网易 163 邮箱网页版，在「设置 → POP3/SMTP/IMAP」中开启 IMAP/SMTP 服务，生成客户端授权码。',
+  },
   gmail: {
     label: 'Gmail',
     badge: 'G',
@@ -70,10 +79,11 @@ const GMAIL_LINKS = {
 };
 
 // 账户分组顺序：同类型邮箱始终挨在一起。
-const ACCOUNT_PROVIDER_ORDER = ['gmail', 'qq', 'custom'];
+const ACCOUNT_PROVIDER_ORDER = ['gmail', 'qq', '163', 'custom'];
 const ACCOUNT_GROUP_LABELS = {
   gmail: 'Gmail',
   qq: 'QQ 邮箱',
+  '163': '网易 163 邮箱',
   custom: '自定义邮箱',
 };
 
@@ -154,6 +164,7 @@ let lastInboxUnread = null;
 let lastAutoRefreshAt = 0;
 let autoRefreshInFlight = false;
 let autoRefreshTimer = null;
+let foldersController = null;
 let notifyEnabled = false;
 const inboxUnreadSnapshot = new Map();
 const accountRows = new Map();
@@ -298,6 +309,7 @@ function bindEvents() {
   els.messageList.addEventListener('scroll', scheduleAutoLoadMore, { passive: true });
 
   document.addEventListener('click', handleDelegatedClick);
+  window.addEventListener('mailite-link-failed', event => showLinkError(event.detail));
   document.addEventListener('keydown', handleKeydown);
 
   const narrow = window.matchMedia(NARROW_QUERY);
@@ -457,6 +469,20 @@ function setActiveSeen(seen) {
   const message = state.messages.find((item) => item.uid === uid);
   if (!message || message.seen === seen) return;
   toggleRowSeen(uid);
+}
+
+function showLinkError(url) {
+  toast('无法打开链接，请复制后手动打开。', 'error', {
+    actionLabel: '复制链接', duration: 9000,
+    onAction: async () => {
+      try {
+        await navigator.clipboard.writeText(url);
+        toast('已复制链接', 'success');
+      } catch {
+        toast('无法访问剪贴板，请右键复制链接。', 'error');
+      }
+    },
+  });
 }
 
 async function handleDelegatedClick(event) {
@@ -699,6 +725,8 @@ function invalidateMailbox() {
   readerCache.clear();
   pendingPage = null;
   listController?.abort();
+  foldersController?.abort();
+  foldersController = null;
   messagesRequestId++;
   state.loadingMessages = false;
   els.messageList.removeAttribute('aria-busy');
@@ -716,6 +744,7 @@ async function selectAccount(accountId) {
   const account = state.accounts.find((item) => item.id === accountId);
   if (!account) return;
 
+  cancelInboxPoll();
   invalidateMailbox();
   const version = mailboxVersion;
   foldersRequestId++;
@@ -786,6 +815,9 @@ function saveFolderPreference(accountId, folderPath) {
 async function loadFolders({ silent = false, notify = true } = {}) {
   const accountId = state.currentAccountId;
   if (!accountId) return;
+  foldersController?.abort();
+  const controller = new AbortController();
+  foldersController = controller;
   const requestId = ++foldersRequestId;
   const flagVersion = flagMutationVersion;
   state.loadingFolders = true;
@@ -795,7 +827,7 @@ async function loadFolders({ silent = false, notify = true } = {}) {
     if (state.folders.length === 0) renderFolders();
   }
   try {
-    const data = await mailboxCache.refreshFolders(accountId);
+    const data = await mailboxCache.refreshFolders(accountId, controller.signal);
     if (requestId !== foldersRequestId || accountId !== state.currentAccountId) return;
     // 加载期间若刚改过标志位，首次进入需重试，静默刷新可直接跳过。
     if (flagVersion !== flagMutationVersion) {
@@ -820,11 +852,13 @@ async function loadFolders({ silent = false, notify = true } = {}) {
     trackInboxUnread(accountId, unread, { notify });
     return true;
   } catch (error) {
+    if (error?.name === 'AbortError') return;
     if (requestId !== foldersRequestId || accountId !== state.currentAccountId) return;
     if (silent) return;
     state.folderError = error.message;
     renderFolders();
   } finally {
+    if (foldersController === controller) foldersController = null;
     if (requestId === foldersRequestId) {
       state.loadingFolders = false;
       els.folderWarning.querySelector('button').removeAttribute('aria-disabled');
@@ -982,6 +1016,7 @@ async function toggleNotifications() {
   }
   if (notifyEnabled) {
     notifyEnabled = false;
+    cancelInboxPoll();
     updateNotifyButton();
     await saveNotificationPreference(false);
     toast('已关闭新邮件系统通知');
@@ -1086,9 +1121,16 @@ async function notifyNewInboxMail(accountId, delta) {
 
 /** 后台轮询其他账户的收件箱未读数；用于账户未读徽标与系统通知。 */
 let inboxPoll;
+function cancelInboxPoll() {
+  inboxPoll?.controller.abort();
+  inboxPoll = null;
+}
+
 function pollAccountInboxes(firstPage) {
   const accounts = state.accounts;
   if (inboxPoll?.accounts === accounts) return inboxPoll.promise;
+  cancelInboxPoll();
+  const controller = new AbortController();
   const background = account => accounts === state.accounts && account.id !== state.currentAccountId;
   const others = accounts.filter(background);
   const ready = [];
@@ -1096,14 +1138,15 @@ function pollAccountInboxes(firstPage) {
     if (!background(account)) return;
     pendingInboxChecks.add(account);
     try {
-      const data = await api.listFolders(account.id, true);
+      const data = await api.listFolders(account.id, true, controller.signal);
       // 期间即使切到该账户又切走，也不能用旧结果覆盖前台读信后的未读数。
       if (!background(account) || !pendingInboxChecks.has(account)) return;
       const unread = inboxUnreadFromFolders(data?.folders);
       mailboxCache.updateInboxUnread(account.id, unread);
       trackInboxUnread(account.id, unread);
       ready.push(account);
-    } catch {
+    } catch (error) {
+      if (error?.name === 'AbortError') return;
       // 单个账户离线不阻塞其他账户。
     } finally {
       pendingInboxChecks.delete(account);
@@ -1114,9 +1157,9 @@ function pollAccountInboxes(firstPage) {
   let next = 0;
   let warm = 0;
   async function worker() {
-    while (next < others.length) await check(others[next++]);
+    while (next < others.length && !controller.signal.aborted) await check(others[next++]);
     await firstPage;
-    while (warm < ready.length) {
+    while (warm < ready.length && !controller.signal.aborted) {
       const account = ready[warm++];
       if (!background(account) || document.hidden || state.loadingMessages ||
           mailboxCache.read(account.id, 'INBOX', state.pageSize)) continue;
@@ -1130,7 +1173,7 @@ function pollAccountInboxes(firstPage) {
   const promise = Promise.all(Array.from({ length: Math.min(2, others.length) }, worker)).finally(() => {
     if (inboxPoll?.promise === promise) inboxPoll = null;
   });
-  inboxPoll = { accounts, promise };
+  inboxPoll = { accounts, promise, controller };
   return promise;
 }
 
@@ -1482,7 +1525,7 @@ async function persistAccountOrder(ids) {
 function createProviderBadge(provider) {
   const key = PROVIDERS[provider] ? provider : 'custom';
   const badge = document.createElement('span');
-  badge.className = `provider-badge ${key}`;
+  badge.className = `provider-badge ${key === '163' ? 'netease' : key}`;
   badge.textContent = PROVIDERS[key].badge;
   badge.setAttribute('aria-hidden', 'true');
   return badge;
@@ -4172,7 +4215,7 @@ function attachRecipientAutocomplete(input, field, contacts, others) {
 function openAccountModal(presetProvider = '', account = null) {
   const isEdit = Boolean(account);
   const requestedProvider = account?.provider || presetProvider;
-  const initialProvider = ['qq', 'gmail', 'custom'].includes(requestedProvider) ? requestedProvider : 'qq';
+  const initialProvider = ACCOUNT_PROVIDER_ORDER.includes(requestedProvider) ? requestedProvider : 'qq';
 
   const overlay = document.createElement('div');
   overlay.className = 'modal-overlay';
@@ -4205,6 +4248,7 @@ function openAccountModal(presetProvider = '', account = null) {
   for (const [value, label] of [
     ['qq', 'QQ 邮箱'],
     ['gmail', 'Gmail'],
+    ['163', '网易 163 邮箱'],
     ['custom', '自定义 IMAP / SMTP'],
   ]) {
     const option = document.createElement('option');
@@ -4228,6 +4272,9 @@ function openAccountModal(presetProvider = '', account = null) {
         createExternalLink('打开应用专用密码页面', GMAIL_LINKS.appPasswords, 'btn ghost small'),
         makeButton('查看完整配置教程', 'btn ghost small', { action: 'open-gmail-guide' }),
       );
+      guideActions.hidden = false;
+    } else if (provider === '163') {
+      guideActions.append(createExternalLink('打开网易 163 邮箱', 'https://mail.163.com/', 'btn ghost small'));
       guideActions.hidden = false;
     } else if (provider === 'qq') {
       guideActions.append(
@@ -4297,6 +4344,7 @@ function openAccountModal(presetProvider = '', account = null) {
   let lastProvider = null;
   const applyProvider = (provider, serverValues = null) => {
     const preset = PROVIDERS[provider] || PROVIDERS.custom;
+    emailInput.placeholder = provider === '163' ? '你的邮箱名@163.com' : 'you@example.com';
     providerHint.textContent = preset.hint;
     renderGuideActions(provider);
     secretInput.placeholder = preset.secretPlaceholder;
@@ -4447,6 +4495,11 @@ function openAccountModal(presetProvider = '', account = null) {
     }
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
       setError('邮箱地址格式不正确，请检查后再试。');
+      emailInput.focus();
+      return;
+    }
+    if (provider === '163' && !/@163\.com$/i.test(email)) {
+      setError('请填写以 @163.com 结尾的完整邮箱地址。');
       emailInput.focus();
       return;
     }

@@ -50,8 +50,8 @@ function createFakeMailService() {
     async validateAccount() {
       return { ok: true };
     },
-    async listFolders(id) {
-      calls.listFolders.push({ id });
+    async listFolders(id, options) {
+      calls.listFolders.push({ id, options });
       return [
         { path: 'INBOX', name: 'INBOX', specialUse: '\\Inbox', unread: 2, messages: 5 },
         { path: 'Sent', name: 'Sent', specialUse: '\\Sent', unread: 0, messages: 1 },
@@ -178,6 +178,33 @@ test('GET 文件夹列表调用 mailService 并返回未读数', async (t) => {
   assert.equal(data.folders[0].unread, 2);
   assert.equal(fake.calls.listFolders.length, 1);
   assert.equal(fake.calls.listFolders[0].id, account.id);
+});
+
+test('GET 文件夹列表在客户端断开后取消服务请求', async (t) => {
+  const fake = createFakeMailService();
+  let aborted = false;
+  fake.listFolders = async (id, { signal } = {}) => {
+    await new Promise((resolve, reject) => {
+      const cancel = () => {
+        aborted = true;
+        reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+      };
+      if (signal?.aborted) return cancel();
+      signal?.addEventListener('abort', cancel, { once: true });
+    });
+    return [];
+  };
+  const { instance } = await startServer(t, { mailService: fake });
+  const account = await createAccount(instance);
+  const controller = new AbortController();
+  const request = fetch(`${instance.url}/api/accounts/${account.id}/folders`, { signal: controller.signal });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  controller.abort();
+  await assert.rejects(request, error => error?.name === 'AbortError');
+  for (let attempt = 0; attempt < 20 && !aborted; attempt += 1) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(aborted, true);
 });
 
 test('GET 邮件列表透传 folder/page/pageSize/search/unreadOnly/flaggedOnly 并返回分页信息', async (t) => {
@@ -465,11 +492,23 @@ test('sanitizeMailHtml 移除脚本、事件属性与危险链接', () => {
 
 test('sanitizeMailHtml 允许安全样式并移除 url()/position', () => {
   const { html } = sanitizeMailHtml(
-    '<div style="color:#ff0000;font-weight:bold;text-align:center;position:fixed;background-image:url(javascript:alert(1))">正文</div>',
+    '<div style="color:#ff0000;font-weight:bold;text-align:center;padding:12px;width:640px;border-radius:6px;background:#2563eb;background-image:linear-gradient(#2563eb,#1d4ed8);position:fixed;background-image:url(javascript:alert(1))">正文</div>',
   );
   assert.match(html, /color:\s*#ff0000/i);
   assert.match(html, /font-weight:\s*bold/i);
+  assert.match(html, /padding:\s*12px/i);
+  assert.match(html, /width:\s*640px/i);
+  assert.match(html, /border-radius:\s*6px/i);
+  assert.match(html, /background:\s*#2563eb/i);
   assert.doesNotMatch(html, /url\(|position|javascript:/i);
+});
+
+test('sanitizeMailHtml 保留安全渐变并移除背景图片 URL', () => {
+  const { html } = sanitizeMailHtml(
+    '<a href="https://example.com" style="background:linear-gradient(#fff,#eee);background-image:url(https://example.com/bg.png)">按钮</a>',
+  );
+  assert.match(html, /background:linear-gradient\(#fff,#eee\)/i);
+  assert.doesNotMatch(html, /background-image|https:\/\/example\.com\/bg\.png/i);
 });
 
 test('sanitizeMailHtml 默认阻止远程图片并按需放行', () => {
@@ -994,4 +1033,34 @@ test('Gmail 建连和问候超时只提示网络问题，认证失败单独提�
   }
   code = 'AUTH';
   await assert.rejects(service.listFolders('demo'), /认证失败/);
+});
+
+test('sanitizeMailHtml 保留邮件内部样式和布局类名，同时清除 CSS 外链与危险定位', () => {
+  const { html } = sanitizeMailHtml(`
+    <style>
+      .mail-card { width: 640px; border-collapse: separate; padding: 18px; }
+      @media (max-width: 600px) { .mail-card { width: 100%; } }
+      @import url(https://evil.example/x.css);
+      .cover { position: fixed; background: url(https://evil.example/a); }
+    </style>
+    <table id="mail-root" class="mail-card"><tr><td style="letter-spacing:1px">内容</td></tr></table>
+    <script>bad()</script>`);
+  assert.match(html, /<style>/i);
+  assert.match(html, /\.mail-card/);
+  assert.match(html, /class="mail-card"/);
+  assert.match(html, /id="mail-root"/);
+  assert.match(html, /border-collapse: separate/i);
+  assert.doesNotMatch(html, /@import|evil\\.example|position:\\s*fixed|<script/i);
+});
+
+test('sanitizeMailHtml 保留常见营销邮件的排版标签与表格属性', () => {
+  const { html } = sanitizeMailHtml(
+    '<center role="presentation"><table width="640" bgcolor="#fff"><tr><td align="center" valign="top">' +
+      '<font face="Arial"><small>提示</small><sup>1</sup></font></td></tr></table></center>',
+  );
+  assert.match(html, /<center[^>]*role="presentation"/i);
+  assert.match(html, /<table[^>]*width="640"[^>]*bgcolor="#fff"/i);
+  assert.match(html, /<td[^>]*align="center"[^>]*valign="top"/i);
+  assert.match(html, /<font[^>]*face="Arial"/i);
+  assert.match(html, /<small>提示<\/small><sup>1<\/sup>/i);
 });

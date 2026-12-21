@@ -56,8 +56,8 @@ export function createMailboxCache(api, now = Date.now) {
     return data;
   });
 
-  const fetchFolders = singleFlight(async (_, id, version) => {
-    const data = await api.listFolders(id);
+  const fetchFolders = singleFlight(async (_, id, version, signal) => {
+    const data = await api.listFolders(id, false, signal);
     if (version === versions.get(id)) directory.set(id, { time: now(), folders: data.folders });
     return data;
   });
@@ -74,9 +74,17 @@ export function createMailboxCache(api, now = Date.now) {
       if (entry && now() - entry.time < 60_000) return entry.folders;
       directory.delete(id);
     },
-    refreshFolders(id) {
+    refreshFolders(id, signal) {
       const version = versions.get(id);
-      return fetchFolders(JSON.stringify([id, version]), id, version);
+      // 可取消的前台请求不能复用旧的 singleFlight，否则旧账号的 AbortError
+      // 可能被刚切回的同一账号复用。
+      if (signal) {
+        return api.listFolders(id, false, signal).then(data => {
+          if (version === versions.get(id)) directory.set(id, { time: now(), folders: data.folders });
+          return data;
+        });
+      }
+      return fetchFolders(JSON.stringify([id, version]), id, version, signal);
     },
     refresh(id, folder, pageSize) {
       const version = versions.get(id);

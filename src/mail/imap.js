@@ -21,6 +21,7 @@ export function createImapClient({ host, port, secure, user, pass, timeoutMs = 1
     port,
     secure: Boolean(secure),
     auth: { user, pass },
+    ...(host === 'imap.163.com' ? { clientInfo: { name: 'Mailite', vendor: 'Mailite' } } : {}),
     logger: false,
     connectionTimeout,
     greetingTimeout: timeoutMs,
@@ -121,7 +122,8 @@ function createPoolEntry(account, timeoutMs, key) {
   return entry;
 }
 
-async function acquirePoolEntry(account, timeoutMs, channel) {
+async function acquirePoolEntry(account, timeoutMs, channel, signal) {
+  signal?.throwIfAborted();
   const key = connectionKey(account) + '|' + channel;
   let entry = imapPool.get(key);
   if (entry && entry.state === 'open' && !entry.client.usable) {
@@ -136,11 +138,48 @@ async function acquirePoolEntry(account, timeoutMs, channel) {
     entry = createPoolEntry(account, timeoutMs, key);
     imapPool.set(key, entry);
   }
-  const ready = entry.state === 'connecting' ? await entry.connecting : entry;
+  let ready;
+  try {
+    ready = entry.state === 'connecting'
+      ? await waitForConnection(entry.connecting, signal)
+      : entry;
+  } catch (error) {
+    if (signal?.aborted && entry.state === 'connecting') {
+      // 取消发生在 TCP/TLS 握手期间时，连接完成后立即进入空闲回收，
+      // 避免切换账号留下没有使用者的连接池条目。
+      entry.connecting.then((connected) => {
+        if (connected.active === 0) closePoolEntry(connected);
+      }).catch(() => {});
+    }
+    throw error;
+  }
+  if (signal?.aborted) {
+    if (ready.active === 0 && ready.state === 'open') closePoolEntry(ready);
+    signal.throwIfAborted();
+  }
   clearTimeout(ready.timer);
   ready.timer = null;
   ready.active += 1;
   return ready;
+}
+
+function waitForConnection(connecting, signal) {
+  if (!signal) return connecting;
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason || new DOMException('请求已取消', 'AbortError'));
+    if (signal.aborted) return abort();
+    signal.addEventListener('abort', abort, { once: true });
+    connecting.then(
+      value => {
+        signal.removeEventListener('abort', abort);
+        resolve(value);
+      },
+      error => {
+        signal.removeEventListener('abort', abort);
+        reject(error);
+      },
+    );
+  });
 }
 
 function releasePoolEntry(entry) {
@@ -149,8 +188,8 @@ function releasePoolEntry(entry) {
 }
 
 /** 同一条连接允许并发命令，邮箱锁由 ImapFlow 内部排队协调；空闲 5 分钟后自动登出释放。 */
-async function withImapClient(account, fn, { timeoutMs = IMAP_TIMEOUT_MS, channel = 'mail' } = {}) {
-  const entry = await acquirePoolEntry(account, timeoutMs, channel);
+async function withImapClient(account, fn, { timeoutMs = IMAP_TIMEOUT_MS, channel = 'mail', signal } = {}) {
+  const entry = await acquirePoolEntry(account, timeoutMs, channel, signal);
   try {
     return await fn(entry.client);
   } finally {
@@ -505,11 +544,14 @@ export async function listImapFolders(account, options = {}) {
   return withImapClient(
     account,
     async (client) => {
+      options.signal?.throwIfAborted();
       if (options.inboxOnly) {
         const status = await client.status('INBOX', FOLDER_STATUS_QUERY);
+        options.signal?.throwIfAborted();
         return [buildFolderEntry({ path: 'INBOX', name: 'INBOX', status })];
       }
       const entries = await client.list({ statusQuery: FOLDER_STATUS_QUERY });
+      options.signal?.throwIfAborted();
       const selected = [];
       const seen = new Set();
       for (const entry of entries || []) {
@@ -521,7 +563,12 @@ export async function listImapFolders(account, options = {}) {
       if (!seen.has('INBOX')) {
         selected.unshift({ path: 'INBOX', name: 'INBOX', specialUse: '\\Inbox' });
       }
-      const ready = await Promise.all(selected.map((entry) => ensureFolderStatus(client, entry)));
+      const ready = await Promise.all(selected.map(async (entry) => {
+        options.signal?.throwIfAborted();
+        const result = await ensureFolderStatus(client, entry);
+        options.signal?.throwIfAborted();
+        return result;
+      }));
       return ready.map((entry) => buildFolderEntry(entry));
     },
     // Gmail 标签较多时逐个 STATUS 会阻塞读信，目录使用独立的可复用连接。
