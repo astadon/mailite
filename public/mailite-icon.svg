@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="title">
+  <title id="title">Mailite 黑橙应用图标第二版</title>
+  <rect x="32" y="32" width="448" height="448" rx="112" fill="#111111" stroke="#2A2A2A" stroke-width="2"/>
+  <rect x="102" y="150" width="308" height="212" rx="48" fill="#FFA31A"/>
+  <path d="M154 306v-97l102 71 102-71v97" fill="none" stroke="#111111" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -411,7 +411,12 @@ export function openSettings(ctx) {
         break;
       case 9: {
         const brand = el('div','pref-brand');
-        brand.append(icon(['M3 5h18v14H3zM3 6l9 7 9-7'],28));
+        const mark = el('img');
+        mark.src = '/mailite-icon.svg';
+        mark.alt = '';
+        mark.width = 52;
+        mark.height = 52;
+        brand.append(mark);
         panel.append(brand);
         const version = el('strong','','Mailite');
         brand.append(version);

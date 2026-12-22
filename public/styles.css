@@ -164,18 +164,7 @@ a {
   white-space: nowrap;
 }
 
-.brand-mark {
-  color: white;
-  font-size: 20px;
-  line-height: 1;
-  display: grid;
-  place-items: center;
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
-  background: linear-gradient(150deg, #438aff, #164ce3);
-  box-shadow: inset 0 1px 0 #ffffff40, 0 2px 6px #2463ef33;
-}
+.brand-mark { display: block; flex: none; }
 
 .brand-name {
   font-size: calc(15px + var(--ui-adjust, 0px));
@@ -4030,7 +4019,6 @@ body:not(:has(:focus-visible)) .message-row.is-active:not(.is-open),
 .pref-account summary { padding:14px 0; cursor:grab; overflow-wrap:anywhere; }
 .pref-tools { justify-content:flex-end; gap:8px; flex-wrap:wrap; }
 .pref-brand { font-size:1.3em; }
-.pref-brand svg { box-sizing:content-box; padding:9px; border-radius:12px; background:var(--blue); color:white; }
 @media (max-width:680px) {
   .pref-layout { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); }
   .pref-nav { display:flex; border:0; border-bottom:1px solid var(--border); padding:6px; }
