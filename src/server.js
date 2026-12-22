@@ -1,3 +1,4 @@
+import { connectionStats, removeStats } from './mail/imap-connect.js';
 import { resetConnections } from './mail/imap.js';
 import { resetSystemProxy } from './mail/network.js';
 import { openMailCache } from './mail/cache.js';
@@ -70,7 +71,7 @@ export async function createServer({
       console.warn('[mailite] 本地缓存操作失败，将从邮箱同步。');
     }
   }
-  const hub = createInboxHub(configStore, service);
+  const hub = createInboxHub(configStore, service, mailService ? undefined : resetConnections);
   let actualPort = port;
 
   const applySecurityHeaders = (res) => {
@@ -476,6 +477,7 @@ export async function createServer({
         assertCsrf(req);
         cached(db => db.clear(id));
         if (!configStore.deleteAccount(id)) throw new HttpError(404, '账户不存在。');
+        removeStats(id);
         hub.sync();
         return sendJson(res, 200, { ok: true });
       }
@@ -531,6 +533,11 @@ export async function createServer({
       assertCsrf(req);
       return hub.subscribe(req, res);
     }
+    if (pathname === '/api/network/stats' && method === 'GET') {
+      assertCsrf(req);
+      const entries = configStore.listAccounts().map(({ id }) => [id, connectionStats(id)]);
+      return sendJson(res, 200, Object.fromEntries(entries));
+    }
     if (pathname === '/api/network/reset' && method === 'POST') {
       assertCsrf(req);
       resetSystemProxy();
@@ -554,7 +561,9 @@ export async function createServer({
         const message = cached(db => db.body(id, folder, params.get('validity'), Number(params.get('uid')), params.get('remote') === '1'));
         return sendJson(res, 200, { message });
       }
-      return sendJson(res, 200, cached(db => db.snapshot(id, folder)) || {});
+      const count = Math.max(1, Math.min(1000, Number(params.get('count')) || 1000));
+      const before = Number(params.get('before')) || 0;
+      return sendJson(res, 200, cached(db => db.snapshot(id, folder, count, before)) || {});
     }
     if (pathname === '/api/settings/info' && method === 'GET') {
       assertCsrf(req);

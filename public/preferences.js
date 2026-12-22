@@ -7,7 +7,7 @@ export const defaults = {
   startup: '', lastAccount: '', lastFolders: {}, folder: 'last', refresh: 60, pageSize: 20, language: 'zh',
   theme: 'system', accent: 'blue', font: 'normal', bodySize: 16, density: 'normal',
   snippets: 1, avatars: true, pane: 'right', sidebar: 0, list: 0, motion: true,
-  profiles: {}, sender: '', seenDelay: 0, remote: true, confirmDelete: true, afterDelete: 'next',
+  profiles: {}, sender: '', seenDelay: 0, remote: true, imageCache: true, confirmDelete: true, afterDelete: 'next',
   undo: 10, oldest: false, more: true, position: true, darkMail: true,
   signature: '', signNew: true, signReply: true, quote: true, cc: false, bcc: false,
   confirmSend: false, autocomplete: true, confirmClose: true,

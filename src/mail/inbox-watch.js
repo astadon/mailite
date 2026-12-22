@@ -1,7 +1,9 @@
+import { monitorNetwork } from './network.js';
 import { setTimeout as delay } from 'node:timers/promises';
 
 // 每个账号一条只读连接，多个窗口共享。事件仅携带账户 ID 和数量。
-export function createInboxHub(store, service) {
+export function createInboxHub(store, service, onNetworkChange) {
+  let stopMonitor;
   const streams = new Map();
   const watches = new Map();
 
@@ -37,6 +39,16 @@ export function createInboxHub(store, service) {
     const settings = store.getPreferences().settings || {};
     const enabled = new Set(streams.size && settings.refresh !== 0
       ? store.listAccounts().filter(a => settings.profiles?.[a.id]?.sync !== false).map(a => a.id) : []);
+    if (onNetworkChange && enabled.size && !stopMonitor) {
+      stopMonitor = monitorNetwork(store, () => {
+        onNetworkChange();
+        sync(true);
+        broadcast({ networkChanged: true });
+      });
+    } else if (!enabled.size && stopMonitor) {
+      stopMonitor();
+      stopMonitor = null;
+    }
     for (const [id, controller] of watches) {
       if (!enabled.has(id) || restart === id || restart === true) {
         if (connected.delete(id)) broadcast({ id, disconnected: true });

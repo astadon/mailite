@@ -18,7 +18,7 @@ export function createScheduler() {
       });
     }
   }
-  return async function schedule(task, { priority = 1, concurrency = 2, signal } = {}) {
+  async function schedule(task, { priority = 1, concurrency = 2, signal } = {}) {
     signal?.throwIfAborted();
     const release = await new Promise((resolve, reject) => {
       const job = { priority, limit: concurrency, signal, resolve };
@@ -36,7 +36,15 @@ export function createScheduler() {
       signal?.throwIfAborted();
       return await task();
     } finally { release(); }
+  }
+  schedule.promote = (signal, priority) => {
+    const job = queue.find(item => item.signal === signal);
+    if (!job || job.priority <= priority) return;
+    job.priority = priority;
+    queue.sort((a, b) => a.priority - b.priority);
+    drain();
   };
+  return schedule;
 }
 
 export const scheduleConnection = createScheduler();

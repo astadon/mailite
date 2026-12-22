@@ -1244,6 +1244,14 @@ a {
   margin-bottom: 3px;
 }
 
+.message-list.windowed { overflow-anchor: none; }
+.message-list.windowed::before, .message-list.windowed::after { content: ""; display: block; }
+.message-list.windowed::before { height: var(--before-rows); }
+.message-list.windowed::after { height: var(--after-rows); }
+.message-list.windowed .message-row { height: var(--row-height); }
+.message-list.windowed .message-item { height: 100%; }
+.reader-preview { margin: 20px 0; color: var(--text-soft); line-height: 1.7; overflow-wrap: anywhere; }
+
 .message-row:hover {
   background: var(--panel-soft);
 }

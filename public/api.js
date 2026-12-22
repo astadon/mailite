@@ -105,6 +105,7 @@ export async function request(path, { method = 'GET', body, signal, retry = true
 
 export const api = {
   /** 全局偏好设置（新邮件系统通知开关等） */
+  networkStats: () => request('/api/network/stats', { protectedRead: true }),
   resetNetwork: () => request('/api/network/reset', { method: 'POST' }),
   localMail: (params, signal) => request('/api/cache?' + new URLSearchParams(params), { protectedRead: true, signal }),
   clearLocalMail: id => request('/api/cache' + (id ? '?id=' + encodeURIComponent(id) : ''), { method: 'DELETE' }),

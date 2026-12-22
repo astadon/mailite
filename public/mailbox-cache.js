@@ -7,6 +7,20 @@ export function createMailboxCache(api, now = Date.now, ttl = 300_000) {
   const versions = new Map();
   const keyOf = (id, folder, pageSize) => JSON.stringify([id, folder, pageSize]);
 
+  function savePage(id, folder, pageSize, data) {
+    const key = keyOf(id, folder, pageSize);
+    const size = 2 * JSON.stringify(data).length;
+    pages.delete(key);
+    if (size > 8 * 1024 * 1024) return;
+    pages.set(key, { id, folder, data, time: now(), size });
+    let bytes = [...pages.values()].reduce((sum, page) => sum + page.size, 0);
+    while (pages.size > 32 || bytes > 8 * 1024 * 1024) {
+      const oldest = pages.keys().next().value;
+      bytes -= pages.get(oldest).size;
+      pages.delete(oldest);
+    }
+  }
+
   function read(id, folder, pageSize) {
     const key = keyOf(id, folder, pageSize);
     const page = pages.get(key);
@@ -35,11 +49,11 @@ export function createMailboxCache(api, now = Date.now, ttl = 300_000) {
     }
   }
 
-  async function requestPage(_, id, folder, pageSize, version, signal) {
+  async function requestPage(_, id, folder, pageSize, version, signal, background) {
     const previous = read(id, folder, pageSize);
     const known = new Map(previous?.messages.map(row => [row.uid, row]));
     const sync = { validity: previous?.validity, known: [...known.keys()] };
-    const data = await api.listMessages(id, { folder, page: 1, pageSize, sync, ...(signal ? { signal, background: true } : {}) });
+    const data = await api.listMessages(id, { folder, page: 1, pageSize, sync, ...(signal ? { signal, background } : {}) });
     signal?.throwIfAborted();
     data.messages = data.messages.map(row => {
       if (!row.unchanged) return row;
@@ -48,12 +62,7 @@ export function createMailboxCache(api, now = Date.now, ttl = 300_000) {
       if (old.seen === row.seen && old.flagged === row.flagged) return old;
       return { ...old, seen: row.seen, flagged: row.flagged };
     }).sort((a, b) => (Date.parse(b.date) || 0) - (Date.parse(a.date) || 0) || b.uid - a.uid);
-    if (version === versions.get(id)) {
-      const key = keyOf(id, folder, pageSize);
-      pages.delete(key);
-      pages.set(key, { id, folder, data, time: now() });
-      if (pages.size > 32) pages.delete(pages.keys().next().value);
-    }
+    if (version === versions.get(id)) savePage(id, folder, pageSize, data);
     return data;
   }
   const fetchPage = singleFlight(requestPage);
@@ -67,6 +76,10 @@ export function createMailboxCache(api, now = Date.now, ttl = 300_000) {
   return {
     bytes: () => new Blob([JSON.stringify([...pages.values(), ...directory.values()])]).size - 2,
     read, invalidate, updateFlags,
+    seed(id, folder, pageSize, data) {
+      if (!data.validity || !data.messages.length) return;
+      savePage(id, folder, pageSize, data);
+    },
     updateInboxUnread(id, unread) {
       // 后台 STATUS 只更新收件箱，不延长其他目录的有效期。
       const inbox = directory.get(id)?.folders?.find(folder => folder.path.toUpperCase() === 'INBOX');
@@ -89,8 +102,8 @@ export function createMailboxCache(api, now = Date.now, ttl = 300_000) {
       }
       return fetchFolders(JSON.stringify([id, version]), id, version, signal);
     },
-    refresh(id, folder, pageSize, signal) {
-      if (signal) return requestPage(null, id, folder, pageSize, versions.get(id), signal);
+    refresh(id, folder, pageSize, signal, background = false) {
+      if (signal) return requestPage(null, id, folder, pageSize, versions.get(id), signal, background);
       const version = versions.get(id);
       return fetchPage(JSON.stringify([id, folder, pageSize, version]), id, folder, pageSize, version);
     },

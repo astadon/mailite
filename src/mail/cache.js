@@ -49,18 +49,27 @@ export function openMailCache(store) {
       record = JSON.parse(store.decryptSecret(row.payload));
       if (record.key !== digest(key)) throw Error('cache key mismatch');
     } catch {
-      sql('DELETE FROM entries WHERE account=? AND folder=? AND kind=? AND slot=?').run(...key);
+      if (kind === 'list') dropList.run(id, key[1]);
+      else dropSlot.run(...key);
       return;
     }
-    touch.run(Date.now(), ...key);
+    if (kind !== 'header') touch.run(Date.now(), ...key);
     return record.data;
   }
+  const dropList = sql("DELETE FROM entries WHERE account=? AND folder=? AND kind IN ('list','header')");
+  const dropSlot = sql('DELETE FROM entries WHERE account=? AND folder=? AND kind=? AND slot=?');
   function trim() {
     let bytes = total.get().bytes;
     if (bytes <= limit) return;
-    for (const row of sql('SELECT rowid,weight FROM entries ORDER BY touched,rowid').all()) {
-      remove.run(row.rowid);
-      bytes -= row.weight;
+    // 邮件头与对应的加密索引共同淘汰，避免留下指向缺失行的索引。
+    for (const row of sql("SELECT rowid,account,folder,kind,weight FROM entries WHERE kind<>'header' ORDER BY touched,rowid").all()) {
+      if (row.kind === 'list') {
+        dropList.run(row.account, row.folder);
+        bytes = total.get().bytes;
+      } else {
+        remove.run(row.rowid);
+        bytes -= row.weight;
+      }
       if (bytes <= limit) break;
     }
   }
@@ -68,8 +77,12 @@ export function openMailCache(store) {
     if (!limit) return;
     const key = [id, digest(folder), kind, slot];
     const payload = store.encryptSecret(JSON.stringify({ key: digest(key), data }));
-    if (payload.length > Math.min(limit, 8 * MB)) return;
-    put.run(...key, Date.now(), payload.length, data.messages?.length || 0, payload);
+    if (payload.length > Math.min(limit, 8 * MB)) {
+      if (kind === 'header') throw Error('Oversized header');
+      return;
+    }
+    put.run(...key, Date.now(), payload.length, data.uids?.length || 0, payload);
+    if (kind === 'header') return;
     if (kind === 'body') {
       sql("DELETE FROM entries WHERE rowid IN (SELECT rowid FROM entries WHERE account=? AND kind='body' ORDER BY touched DESC,rowid DESC LIMIT -1 OFFSET 200)").run(id);
     }
@@ -90,74 +103,126 @@ export function openMailCache(store) {
     else trim();
   }
   resize(store.getPreferences().settings?.diskCache ?? defaults.diskCache);
+  const headerKey = (validity, uid) => digest([validity, uid]);
+  function indexFor(id, folder) {
+    const index = read(id, folder, 'list');
+    if (!index?.messages) return index;
+    // 首次访问旧版快照时在当前事务内拆分，升级后仍可离线阅读。
+    const { validity, total, messages } = index;
+    for (const row of messages) write(id, folder, 'header', row, headerKey(validity, row.uid));
+    const migrated = { validity, total, uids: messages.map(row => row.uid).sort((a, b) => b - a) };
+    write(id, folder, 'list', migrated);
+    return migrated;
+  }
+
+  function patchRows(id, folder, index, uids, patch) {
+    let changed = false;
+    for (const uid of uids) {
+      const slot = headerKey(index.validity, uid);
+      const row = read(id, folder, 'header', slot);
+      if (!row) continue;
+      const update = patch(row);
+      if (Object.keys(update).every(key => update[key] === row[key])) continue;
+      write(id, folder, 'header', { ...row, ...update }, slot);
+      changed = true;
+    }
+    if (changed) trim();
+    return changed;
+  }
+
   const saveList = db.transaction((id, folder, result, boundary) => {
-    const old = read(id, folder, 'list');
+    if (!limit || !result.validity) return;
+    const old = indexFor(id, folder);
+    const { validity, total, messages } = result;
+    const same = old?.validity === validity;
     if (result.previews) {
-      if (!old || old.validity !== result.validity) return;
+      if (!same) return;
       const snippets = new Map(result.previews.map(row => [row.uid, row.snippet]));
-      for (const row of old.messages) if (snippets.has(row.uid)) {
-        row.snippet = snippets.get(row.uid);
-        row.previewLoaded = true;
-      }
-      write(id, folder, 'list', old);
+      patchRows(id, folder, old, snippets.keys(), row => ({ snippet: snippets.get(row.uid), previewLoaded: true }));
       return;
     }
-    if (!result.validity || !Array.isArray(result.messages)) return;
-    const same = old?.validity === result.validity;
-    if (boundary && (!same || !old.messages.some(row => row.uid === Number(boundary)))) return;
-    if (!same) discard.run(id, digest(folder));
-    const previous = new Map(same ? old.messages.map(row => [row.uid, row]) : []);
-    const rows = boundary ? old.messages.filter(row => row.uid >= Number(boundary)) : [];
-    for (const item of result.messages) {
-      const prior = previous.get(item.uid);
-      if (item.unchanged && !prior) return;
-      if (item.unchanged) rows.push({ ...prior, seen: item.seen, flagged: item.flagged });
-      else if (prior?.previewLoaded && !item.previewLoaded) rows.push({ ...item, snippet: prior.snippet, previewLoaded: true });
-      else rows.push(item);
+    if (!Array.isArray(messages)) return;
+    const previous = new Set(same ? old.uids : []);
+    if (boundary && !previous.has(Number(boundary))) return;
+    if (messages.some(row => row.unchanged && !previous.has(row.uid))) return;
+    const folderKey = digest(folder);
+    if (!same) discard.run(id, folderKey);
+    const order = boundary ? old.uids.filter(uid => uid >= Number(boundary)) : [];
+    for (const item of messages) order.push(item.uid);
+    if (result.hasMore && previous.has(result.nextBeforeUid)) {
+      order.push(...old.uids.filter(uid => uid < result.nextBeforeUid));
     }
-    if (same && result.hasMore && result.nextBeforeUid && previous.has(result.nextBeforeUid)) {
-      rows.push(...old.messages.filter(row => row.uid < result.nextBeforeUid));
+    const uids = [...new Set(order)].sort((a, b) => b - a).slice(0, Math.min(total, 1000));
+    const kept = new Set(uids);
+    for (const uid of previous) {
+      if (!kept.has(uid)) dropSlot.run(id, folderKey, 'header', headerKey(validity, uid));
     }
-    const messages = [...new Map(rows.map(row => [row.uid,row])).values()].slice(0, Math.min(result.total, 1000));
-    write(id, folder, 'list', { validity: result.validity, total: result.total, messages });
-    let remaining = 1000 - messages.length;
-    for (const entry of sql("SELECT rowid,items FROM entries WHERE account=? AND kind='list' AND folder<>? ORDER BY touched DESC").all(id,digest(folder))) {
-      const count = entry.items;
-      if (count > remaining) remove.run(entry.rowid);
-      else remaining -= count;
+    for (const item of messages) {
+      if (!kept.has(item.uid)) continue;
+      const slot = headerKey(validity, item.uid);
+      const prior = previous.has(item.uid) && read(id, folder, 'header', slot);
+      let row = item;
+      if (item.unchanged) {
+        if (!prior) continue;
+        if (prior.seen === item.seen && prior.flagged === item.flagged) continue;
+        row = { ...prior, seen: item.seen, flagged: item.flagged };
+      } else if (prior?.previewLoaded && !item.previewLoaded) {
+        row = { ...item, snippet: prior.snippet, previewLoaded: true };
+      }
+      write(id, folder, 'header', row, slot);
+    }
+    write(id, folder, 'list', { validity, total, uids });
+    let remaining = 1000 - uids.length;
+    for (const entry of sql("SELECT folder,items FROM entries WHERE account=? AND kind='list' AND folder<>? ORDER BY touched DESC").all(id, folderKey)) {
+      if (entry.items > remaining) dropList.run(id, entry.folder);
+      else remaining -= entry.items;
     }
   });
-  function change(id, folder, uids, flags) {
-    const page = read(id, folder, 'list');
-    if (!page) return;
-    const matches = row => !uids || uids.includes(row.uid);
+
+  const change = db.transaction((id, folder, uids, flags) => {
+    const index = indexFor(id, folder);
+    if (!index) return;
     if (flags) {
-      const changed = page.messages.some(row => matches(row) && ['seen', 'flagged'].some(
-        key => typeof flags[key] === 'boolean' && row[key] !== flags[key]));
-      if (!changed) return;
-      for (const row of page.messages) if (matches(row)) {
-        if (typeof flags.seen === 'boolean') row.seen = flags.seen;
-        if (typeof flags.flagged === 'boolean') row.flagged = flags.flagged;
-      }
+      const update = {};
+      for (const key of ['seen', 'flagged']) if (typeof flags[key] === 'boolean') update[key] = flags[key];
+      if (!patchRows(id, folder, index, uids || index.uids, () => update)) return;
     } else {
-      const before = page.messages.length;
-      page.messages = page.messages.filter(row => !matches(row));
-      page.total -= before - page.messages.length;
-      for (const uid of uids) for (const remote of [true,false]) {
-        sql("DELETE FROM entries WHERE account=? AND folder=? AND kind='body' AND slot=?").run(id,digest(folder),digest([page.validity,uid,remote]));
+      const removed = new Set(uids);
+      const kept = index.uids.filter(uid => !removed.has(uid));
+      index.total -= index.uids.length - kept.length;
+      index.uids = kept;
+      const folderKey = digest(folder);
+      for (const uid of removed) {
+        dropSlot.run(id, folderKey, 'header', headerKey(index.validity, uid));
+        for (const remote of [true, false]) {
+          dropSlot.run(id, folderKey, 'body', digest([index.validity, uid, remote]));
+        }
       }
+      write(id, folder, 'list', index);
     }
     versions.set(id, (versions.get(id) || 0) + 1);
-    write(id, folder, 'list', page);
-  }
+  });
+
+  const snapshot = db.transaction((id, folder, count = 1000, before = 0) => {
+    const folders = read(id, '', 'folders');
+    const index = indexFor(id, folder);
+    if (!index) return { folders };
+    const { validity, total, uids } = index;
+    const start = before ? uids.indexOf(before) : 0;
+    if (start < 0) return { folders };
+    const messages = [];
+    for (const uid of uids.slice(start, start + count + Number(Boolean(before)))) {
+      const row = read(id, folder, 'header', headerKey(validity, uid));
+      if (!row) break;
+      messages.push(row);
+    }
+    return { folders, list: { validity, total, messages } };
+  });
   return {
-    version, resize, clear, change, saveList,
+    version, resize, clear, change, saveList, snapshot,
     clearBodies() { generation++; db.exec("DELETE FROM entries WHERE kind='body'"); },
     bytes: () => total.get().bytes,
     folders: (id, folders) => write(id, '', 'folders', folders),
-    snapshot(id, folder) {
-      return { folders: read(id, '', 'folders'), list: read(id, folder, 'list') };
-    },
     body(id, folder, validity, uid, remote, message) {
       if (!validity) return;
       const slot = digest([validity, uid, remote]);

@@ -38,21 +38,21 @@ test('勿扰时段可跨午夜，结束时立即恢复',()=>{
   assert.deepEqual([at(9),at(18)],[true,false]);
 });
 
-test('代理范围隔离，系统代理不可用时不会悄悄直连',()=>{
+test('代理范围隔离，系统代理不可用时不会悄悄直连',async()=>{
   const gmail = {provider:'gmail',id:'g'}, qq = {provider:'qq',id:'q'};
   const system = () => 'socks5://127.0.0.1:7890';
   assert.equal(defaults.proxy, 'system');
   assert.equal(defaults.scope, 'gmail');
-  assert.equal(networkFor(gmail, {}, system).proxy, system());
-  assert.equal(networkFor(qq, {}, system).proxy, undefined);
-  assert.equal(networkFor(gmail, {proxy:'direct'}, system).proxy, undefined);
+  assert.equal((await networkFor(gmail, {}, system)).proxy, system());
+  assert.equal((await networkFor(qq, {}, system)).proxy, undefined);
+  assert.equal((await networkFor(gmail, {proxy:'direct'}, system)).proxy, undefined);
   const p = {proxy:'socks5',port:1080};
-  assert.equal(networkFor(gmail,p).proxy,'socks5://127.0.0.1:1080');
-  assert.equal(networkFor(qq,p).proxy,undefined);
+  assert.equal((await networkFor(gmail,p)).proxy,'socks5://127.0.0.1:1080');
+  assert.equal((await networkFor(qq,p)).proxy,undefined);
   Object.assign(p,{proxy:'http',scope:'selected',proxyAccounts:['q']});
-  assert.equal(networkFor(qq,p).proxy,'http://127.0.0.1:1080');
-  assert.equal(networkFor(gmail,p).proxy,undefined);
-  assert.throws(()=>networkFor(qq,{proxy:'system',scope:'all'},()=>''),/代理/);
+  assert.equal((await networkFor(qq,p)).proxy,'http://127.0.0.1:1080');
+  assert.equal((await networkFor(gmail,p)).proxy,undefined);
+  await assert.rejects(networkFor(qq,{proxy:'system',scope:'all'},()=>''),/代理/);
 });
 
 test('IMAP、SMTP 验证与实际读信使用相同网络偏好，手动已读保留 peek',async()=>{

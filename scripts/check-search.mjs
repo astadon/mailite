@@ -79,6 +79,7 @@ try {
   const feedback = dialog.getByRole('status');
   await inbox.getByText('首页邮件').waitFor();
 
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await page.keyboard.press('Control+f');
   assert(await input.evaluate(el => document.activeElement === el));
   await input.evaluate(el => {

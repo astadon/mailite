@@ -63,3 +63,16 @@ test('即时命中仅用于已读邮件，旧请求不会在清空后恢复缓�
   assert.equal(cache.getCached('demo', { ...options, folder: 'Archive' }, row), null);
   assert.equal(cache.getCached('other', options, row), null);
 });
+
+test('正文内存按字节淘汰，清除一个账号不影响其他账号', async () => {
+  const cache = createReaderCache(async () => ({ seen: true, text: '文'.repeat(100) }), { maxBytes: 550 });
+  const options = { folder: 'INBOX', uid: 2, validity: '12' };
+  const row = { seen: true };
+  for (const id of ['a', 'b', 'c']) await cache.read(id, options, row);
+  assert.equal(cache.getCached('a', options, row), null);
+  assert.ok(cache.bytes() <= 550);
+  cache.clear('b');
+  assert.ok(cache.getCached('c', options, row));
+  cache.clear();
+  assert.equal(cache.bytes(), 0);
+});

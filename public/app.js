@@ -4,7 +4,7 @@ import { openSettings, applyAppearance, installDividers } from './settings.js';
 import { createAttachmentPicker } from './compose-attachments.js';
 import { createMailboxCache } from './mailbox-cache.js';
 import { openInboxSearch } from './inbox-search.js';
-import { reconcileMessages } from './message-list.js';
+import { reconcileMessages, resetMessageWindow, revealMessage } from './message-list.js';
 import { mergeInboxHead, mergePage, resumePage, refreshLoadedPages } from './pagination.js';
 import {
   normalizeAddress,
@@ -34,6 +34,7 @@ import {
   splitRecipientInput,
   validateRecipients,
 } from './contacts.js';
+import { clearImages, imageBytes, messageImages } from './image-cache.js';
 import { renderHtmlBody, renderPlainTextBody } from './mail-body.js';
 
 const PROVIDERS = {
@@ -187,20 +188,38 @@ let accountMenuAnchor = null;
 let realtimeAvailable = false;
 const listening = new Set();
 const verifiedAt = new Map();
+const retryAfter = new Map();
+const performanceStats = new Map();
+
+function recordRead(id, elapsed, source) {
+  const samples = performanceStats.get(id) || [];
+  samples.push({ elapsed, source });
+  if (samples.length > 50) samples.shift();
+  performanceStats.set(id, samples);
+}
+
+function readStats(id) {
+  const samples = performanceStats.get(id);
+  if (!samples?.length) return null;
+  const average = samples.reduce((sum, item) => sum + item.elapsed, 0) / samples.length;
+  const hits = samples.filter(item => item.source !== 'network').length;
+  return { average: Math.round(average), percent: Math.round(hits * 100 / samples.length), count: samples.length };
+}
 const unreadChecks = new Map();
 let reconnecting = false;
 function needsCheck(id) {
   return !listening.has(id) || Date.now() - (verifiedAt.get(id) || 0) >= 300000;
 }
-async function reconnectMail(manual = false) {
+async function reconnectMail(manual = false, alreadyReset = false) {
   if (reconnecting || !navigator.onLine || !state.currentAccountId) return;
   if (!manual && (!prefs.refresh || (document.hidden && (!notifyEnabled || !prefs.background)))) return;
   reconnecting = true;
   cancelInboxPoll();
   stopPrefetch();
   verifiedAt.clear();
+  retryAfter.clear();
   try {
-    await api.resetNetwork();
+    if (!alreadyReset) await api.resetNetwork();
     syncInboxStream();
     if (manual || prefs.profiles[state.currentAccountId]?.sync !== false) {
       await Promise.all([loadFolders({ silent: true }), !state.search && loadMessages({ restore: true })]);
@@ -258,11 +277,13 @@ function syncInboxStream(stop = false) {
   if (liveController) return;
   liveController = new AbortController();
   void watchInboxes(liveController.signal, event => {
+    if (event.networkChanged) return void reconnectMail(false, true);
     if (event.disconnected) {
       listening.delete(event.id);
       return;
     }
     listening.add(event.id);
+    retryAfter.delete(event.id);
     if (event.ready) verifiedAt.set(event.id, Date.now());
     queueInboxChange(event);
     if (readerPending && !event.ready) checkUnreadWhileReading(event.id);
@@ -326,13 +347,21 @@ function rememberView() {
   const { messages, page, nextPage, total, hasMore, listCursor, search, unreadOnly, flaggedOnly, selectedUid } = state;
   const key = viewKey();
   mailboxViews.delete(key);
-  mailboxViews.set(key, { list: { messages, page, nextPage, total, hasMore, listCursor, search, unreadOnly, flaggedOnly },
+  const size = 2 * JSON.stringify(messages).length;
+  if (size > 12 * 1024 * 1024) return;
+  mailboxViews.set(key, { size, list: { messages, page, nextPage, total, hasMore, listCursor, search, unreadOnly, flaggedOnly },
     selectedUid, top: els.messageList.scrollTop });
-  if (mailboxViews.size > 12) mailboxViews.delete(mailboxViews.keys().next().value);
+  let bytes = [...mailboxViews.values()].reduce((sum, view) => sum + view.size, 0);
+  while (mailboxViews.size > 12 || bytes > 12 * 1024 * 1024) {
+    const oldest = mailboxViews.keys().next().value;
+    bytes -= mailboxViews.get(oldest).size;
+    mailboxViews.delete(oldest);
+  }
 }
 
 function restoreView() {
   const view = mailboxViews.get(viewKey());
+  mailboxViews.delete(viewKey());
   state.unreadOnly = view?.list.unreadOnly ?? false;
   state.flaggedOnly = view?.list.flaggedOnly ?? false;
   updateFilterToggles();
@@ -1452,7 +1481,7 @@ function pollAccountInboxes(firstPage, only) {
   const others = accounts.filter(account => background(account) && (!only || only.has(account.id)));
   const ready = [];
   const check = async account => {
-    if (!background(account)) return;
+    if (!background(account) || retryAfter.get(account.id)?.until > Date.now()) return;
     pendingInboxChecks.add(account);
     try {
       const data = await api.listFolders(account.id, true, controller.signal);
@@ -1463,10 +1492,13 @@ function pollAccountInboxes(firstPage, only) {
       trackInboxUnread(account.id, unread);
       lastSync.set(account.id, Date.now());
       verifiedAt.set(account.id, Date.now());
+      retryAfter.delete(account.id);
       if (prefs.preload && !prefs.oldest) ready.push(account);
     } catch (error) {
       if (error?.name === 'AbortError') return;
-      // 单个账户离线不阻塞其他账户。
+      if (!background(account)) return;
+      const delay = Math.min(300000, (retryAfter.get(account.id)?.delay || 15000) * 2);
+      retryAfter.set(account.id, { delay, until: Date.now() + delay });
     } finally {
       if (!controller.signal.aborted) pendingInboxChecks.delete(account);
     }
@@ -1489,7 +1521,8 @@ function pollAccountInboxes(firstPage, only) {
       if (readerPending || !background(account) || document.hidden || state.loadingMessages ||
           mailboxCache.read(account.id, 'INBOX', state.pageSize)) continue;
       try {
-        await mailboxCache.refresh(account.id, 'INBOX', state.pageSize, lowPriority.signal);
+        const signal = AbortSignal.any?.([controller.signal, lowPriority.signal]) ?? controller.signal;
+        await mailboxCache.refresh(account.id, 'INBOX', state.pageSize, signal, true);
       } catch {
         // 预热失败时由用户下一次打开收件箱重新获取。
       }
@@ -2170,6 +2203,9 @@ async function removeAccount(accountId) {
   try {
     await api.deleteAccount(accountId);
     forgetViews(accountId);
+    performanceStats.delete(accountId);
+    retryAfter.delete(accountId);
+    clearImages(accountId);
     readerCache.clear(accountId);
     lastSync.delete(accountId);
     connectionResults.delete(accountId);
@@ -2247,7 +2283,7 @@ async function loadMessages({ page = 1, append = false, silent = false, restore 
 
   try {
     if (restore && fast && !cached && !inPlace && localCacheAvailable && prefs.diskCache) {
-      const local = await api.localMail({ id: accountId, folder }, listController.signal).catch(() => null);
+      const local = await api.localMail({ id: accountId, folder, count: state.pageSize }, listController.signal).catch(() => null);
       if (requestId !== messagesRequestId) return;
       if (local?.folders && !state.folders.length) {
         state.folders = local.folders;
@@ -2258,6 +2294,7 @@ async function loadMessages({ page = 1, append = false, silent = false, restore 
         const messages = local.list.messages.slice(0, state.pageSize);
         cached = { ...local.list, messages, page: 1, pageSize: state.pageSize, hasMore: messages.length < local.list.total,
           nextBeforeUid: Math.min(...messages.map(row => row.uid)) };
+        mailboxCache.seed(accountId, folder, state.pageSize, cached);
         state.listCursor = listCursor(cached);
         Object.assign(state, mergePage([], messages, cached, 1, state.pageSize));
         renderMessages();
@@ -2270,7 +2307,7 @@ async function loadMessages({ page = 1, append = false, silent = false, restore 
       throw new Error('网络离线，暂无可用缓存。');
     }
     const first = fast
-      ? await mailboxCache.refresh(accountId, folder, state.pageSize)
+      ? await mailboxCache.refresh(accountId, folder, state.pageSize, listController.signal)
       : await api.listMessages(accountId, {
           folder, page, pageSize: state.pageSize, signal: listController.signal, cursor, oldest: prefs.oldest,
           search, unreadOnly, flaggedOnly,
@@ -2291,6 +2328,9 @@ async function loadMessages({ page = 1, append = false, silent = false, restore 
       : first);
     if (requestId !== messagesRequestId || accountId !== state.currentAccountId) return;
     lastSync.set(accountId, Date.now());
+    // 首屏完成后紧接着的窗口聚焦事件无需再次刷新整页。
+    if (!append && !search && !unreadOnly && !flaggedOnly) lastAutoRefreshAt = Date.now();
+    retryAfter.delete(accountId);
     if (folder.toUpperCase() === 'INBOX' && !search && !unreadOnly && !flaggedOnly) verifiedAt.set(accountId, Date.now());
     // 静默刷新发出后若发生了标志位修改，丢弃这份旧快照。
     if (flagVersion !== flagMutationVersion) {
@@ -2311,6 +2351,7 @@ async function loadMessages({ page = 1, append = false, silent = false, restore 
     if (oldValidity && data.validity && oldValidity !== data.validity) {
       state.activeUid = null;
       forgetViews(accountId);
+      clearImages(accountId);
       readerCache.clear(accountId);
       els.messageList.replaceChildren();
       clearCheckedUids();
@@ -2357,7 +2398,7 @@ async function loadMessages({ page = 1, append = false, silent = false, restore 
     if (silent) return;
     if (append) {
       if (prefs.diskCache && localCacheAvailable && cursor && !search && !unreadOnly && !flaggedOnly && !prefs.oldest) {
-        const local = await api.localMail({ id: accountId, folder }, listController.signal).catch(() => null);
+        const local = await api.localMail({ id: accountId, folder, count: state.pageSize, before: cursor.beforeUid }, listController.signal).catch(() => null);
         if (requestId !== messagesRequestId) return;
         const rows = local?.list?.messages;
         if (local?.list?.validity === cursor.validity && rows.some(row => row.uid === cursor.beforeUid)) {
@@ -2377,6 +2418,7 @@ async function loadMessages({ page = 1, append = false, silent = false, restore 
     state.messages = [];
     state.hasMore = false;
     state.total = 0;
+    resetMessageWindow(els.messageList);
     els.messageList.replaceChildren();
     els.listEmpty.hidden = true;
     els.listMeta.textContent = '';
@@ -2468,6 +2510,7 @@ function scheduleAutoLoadMore() {
 }
 
 function renderListSkeleton() {
+  resetMessageWindow(els.messageList);
   els.listStatus.hidden = true;
   els.listEmpty.hidden = true;
   els.loadMore.hidden = true;
@@ -2516,6 +2559,7 @@ function renderMessages({ appendFrom, keepPosition = false } = {}) {
 
   if (state.messages.length === 0) {
     state.activeUid = null;
+    resetMessageWindow(els.messageList);
     els.messageList.replaceChildren();
     const hasSearch = Boolean(state.search);
     const filterLabel =
@@ -2849,6 +2893,7 @@ async function moveActiveMessage(direction) {
   } else {
     nextIndex = Math.max(0, Math.min(state.messages.length - 1, currentIndex + direction));
   }
+  revealMessage(els.messageList, nextIndex);
   state.activeUid = state.messages[nextIndex].uid;
   updateActiveInList();
   const item = els.messageList.querySelector(`li[data-uid="${state.activeUid}"] .message-item`);
@@ -2879,6 +2924,7 @@ async function navigateMessage(direction, { keyboard = false } = {}) {
     return;
   }
   if (els.messageList.contains(document.activeElement)) document.activeElement.blur();
+  revealMessage(els.messageList, index + direction);
   openMessage(target.uid, { keyboard });
   const item = els.messageList.querySelector(`li[data-uid="${target.uid}"] .message-item`);
   if (item) item.scrollIntoView({ block: 'nearest' });
@@ -3041,6 +3087,7 @@ async function restoreMovedBatch({ accountId, from, to, items, positions }) {
 }
 
 function resetList() {
+  resetMessageWindow(els.messageList);
   updateNewMailButton();
   state.listCursor = null;
   state.pageError = '';
@@ -3171,6 +3218,7 @@ function openMessage(uid, { keyboard = false, preview = null, force = false, rem
   options.validity = row ? state.listCursor?.validity : undefined;
   options.compact = summary?.size > 0 && summary.size <= 65536 && !summary.hasAttachments;
   if (restoring) options.peek = true;
+  const started = performance.now();
   const cached = readerCache.getCached(accountId, options, summary);
   if (!cached) renderReaderLoading(summary);
 
@@ -3193,6 +3241,10 @@ function openMessage(uid, { keyboard = false, preview = null, force = false, rem
       }
       message.validity = options.validity;
       renderReader(message);
+      if (!restoring) {
+        const source = cached ? 'memory' : message.fromCache ? 'disk' : 'network';
+        recordRead(accountId, performance.now() - started, source);
+      }
       if (!restoring && message.fromCache && !message.seen && prefs.seenDelay === 0 && navigator.onLine) {
         void toggleSeen({ automatic: true });
       } else if (!restoring) scheduleSeen();
@@ -3417,6 +3469,13 @@ async function moveCurrentMessage(message, target, select) {
   }
 }
 
+function replaceReaderContent(...nodes) {
+  for (const child of [...els.reader.children]) {
+    if (!child.classList.contains('cached-mail')) child.remove();
+  }
+  els.reader.append(...nodes);
+}
+
 function renderReader(message) {
   cleanupMailBody();
   setReaderPending(false);
@@ -3430,7 +3489,7 @@ function renderReader(message) {
   if (recipients && scrollHost.querySelector(`.reader-article[data-uid="${message.uid}"] details[open]`)) {
     recipients.open = true;
   }
-  scrollHost.replaceChildren(toolbar, article);
+  replaceReaderContent(toolbar, article);
   const offset = prefs.position && positions.get(positionKey(message));
   scrollHost.scrollTop = 0;
   if (offset) requestAnimationFrame(() => requestAnimationFrame(() => {
@@ -3458,8 +3517,26 @@ function renderReader(message) {
   scrollHost.append(footer);
 
   if (html) {
-    releaseMailBody = renderHtmlBody(body, html, text, { size: prefs.bodySize,
-      dark: !prefs.darkMail ? false : prefs.theme === 'system' ? null : prefs.theme === 'dark' });
+    const dark = !prefs.darkMail ? false : prefs.theme === 'system' ? null : prefs.theme === 'dark';
+    const images = prefs.remote && prefs.imageCache && prefs.bodyCache && message.validity
+      ? messageImages(state.currentAccountId, [state.currentFolder, message.validity, message.uid, prefs.bodySize, dark], html)
+      : undefined;
+    const cached = images?.restore();
+    if (cached) {
+      // 保持沙箱挂载，只更新邮件头、附件以及工具栏。
+      body.remove();
+      cached.article.prepend(...article.children);
+      article.remove();
+      cached.article.before(toolbar);
+      releaseMailBody = () => {
+        if (!images.suspend(cached.article, cached.body, cached.release)) cached.release();
+      };
+    } else {
+      const release = renderHtmlBody(body, html, text, { size: prefs.bodySize, dark });
+      releaseMailBody = () => {
+        if (!images?.suspend(article, body, release)) release?.();
+      };
+    }
   } else if (text.trim()) {
     renderPlainTextBody(body, text);
   } else {
@@ -3753,10 +3830,20 @@ function renderReaderLoading(preview = null) {
   const toolbar = els.reader.querySelector('.reader-toolbar:has(.reader-actions-placeholder)') ||
     createReaderToolbar(preview || { uid: state.selectedUid }, { pending: true });
   const article = createReaderArticle(preview);
-  if (preview?.hasAttachments) article.append(createAttachmentSkeleton());
-  article.append(createReaderSkeleton());
+  if (preview?.snippet) {
+    const summary = document.createElement('p');
+    summary.className = 'reader-preview';
+    summary.textContent = preview.snippet;
+    article.append(summary);
+  }
+  const timer = setTimeout(() => {
+    if (!article.isConnected || !readerPending) return;
+    if (preview?.hasAttachments) article.append(createAttachmentSkeleton());
+    article.append(createReaderSkeleton());
+  }, 300);
+  releaseMailBody = () => clearTimeout(timer);
   if (toolbar.isConnected) els.reader.querySelector('.reader-article').replaceWith(article);
-  else els.reader.replaceChildren(toolbar, article);
+  else replaceReaderContent(toolbar, article);
   els.reader.scrollTop = 0;
 }
 
@@ -3806,7 +3893,7 @@ function renderReaderError(message, preview) {
     action: 'retry-open-message', ariaLabel: '重新打开邮件',
   }));
   article.append(box);
-  els.reader.replaceChildren(createReaderToolbar(preview || { uid: state.selectedUid }, { pending: true }), article);
+  replaceReaderContent(createReaderToolbar(preview || { uid: state.selectedUid }, { pending: true }), article);
   els.reader.scrollTop = 0;
 }
 
@@ -3836,7 +3923,7 @@ function renderReaderPlaceholder() {
   hints.hidden = !prefs.singleKeys;
   placeholder.append(icon, text, hints);
   localize(placeholder);
-  els.reader.replaceChildren(placeholder);
+  replaceReaderContent(placeholder);
 }
 
 function closeReader() {
@@ -4934,6 +5021,7 @@ function openAccountModal(presetProvider = '', account = null) {
         await api.updateAccount(account.id, payload);
         mailboxCache.invalidate(account.id);
         forgetViews(account.id);
+        clearImages(account.id);
         readerCache.clear(account.id);
         if (state.currentAccountId === account.id && needsValidation) invalidateMailbox();
         closeModal(overlay);
@@ -5913,7 +6001,6 @@ async function refreshAll() {
     await loadAccounts();
     return;
   }
-  readerCache.clear();
   els.refreshBtn.disabled = true;
   els.refreshBtn.setAttribute('aria-busy', 'true');
   try {
@@ -5954,6 +6041,7 @@ function rememberPosition() {
 }
 
 function resetCaches() {
+  clearImages();
   stopPrefetch();
   forgetViews();
   mailboxCache = createMailboxCache(api, Date.now, prefs.listCache * 60000);
@@ -5964,6 +6052,9 @@ function applySettings(patch) {
   Object.assign(prefs, patch);
   if (Object.keys(patch).every(k => ['lastAccount','lastFolders'].includes(k))) return;
   applyAppearance(prefs);
+  if (('density' in patch || 'snippets' in patch) && els.messageList.classList.contains('windowed')) {
+    renderMessages({ keepPosition: true });
+  }
   if ('language' in patch) {
     localize(els.app);
     if (state.currentMessage) els.reader.querySelector('.reader-toolbar')?.replaceWith(createReaderToolbar(state.currentMessage));
@@ -5992,8 +6083,12 @@ function applySettings(patch) {
   if ('badge' in patch) updateDock();
   if (!prefs.position) positions.clear();
   const networkChanged = ['proxy','host','port','scope','proxyAccounts','ip','timeout','retries','fallbackProxy'].some(key => key in patch);
-  if (networkChanged) connectionResults.clear();
+  if (networkChanged) {
+    connectionResults.clear();
+    retryAfter.clear();
+  }
   if ('diskCache' in patch) stopPrefetch();
+  if ('imageCache' in patch) clearImages();
   if (networkChanged || ['preload','profiles','concurrency','refresh','oldest'].some(key => key in patch)) cancelInboxPoll();
   if (networkChanged || ['listCache','bodyCache','pageSize','oldest','remote','seenDelay'].some(key => key in patch)) resetCaches();
   if (state.currentAccountId && ('pageSize' in patch || 'oldest' in patch)) {
@@ -6049,6 +6144,7 @@ function showSettings() {
     edit(account) { exit(); openAccountModal(account?.provider || '', account); },
     remove(id) { exit(); void removeAccount(id); },
     reorder: persistAccountOrder, results: connectionResults,
+    readStats,
     listening: id => listening.has(id),
     lastSync: id => lastSync.has(id) ? new Date(lastSync.get(id)).toLocaleString() : '—',
     notify: () => notifyEnabled, supported: notificationSupported, toggleNotify: toggleNotifications,
@@ -6065,11 +6161,15 @@ function showSettings() {
       toast('已清除本次搜索','success');
     },
     reconnect: () => reconnectMail(true),
-    cacheSize: () => '≈ ' + ((readerCache.bytes() + mailboxCache.bytes()) / 1024).toFixed(1) + ' KB',
+    cacheSize() {
+      const views = [...mailboxViews.values()].reduce((sum, view) => sum + view.size, 0);
+      return '≈ ' + ((readerCache.bytes() + mailboxCache.bytes() + imageBytes() + views) / 1024).toFixed(1) + ' KB';
+    },
     async clearCache(id) {
       if (id) {
         stopPrefetch();
         mailboxCache.invalidate(id);
+        clearImages(id);
         readerCache.clear(id);
         forgetViews(id);
         for (const key of positions.keys()) if (JSON.parse(key)[0] === id) positions.delete(key);

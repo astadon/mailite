@@ -129,3 +129,12 @@ test('预取只读取正文和引用图片，普通附件点击后单独下载�
   await assert.rejects(updateImapFlags(account, { ...request, validity: '2', seen: true }), /重建/);
   assert.equal(store.mock.callCount(), 0);
 });
+
+test('预读结束后前台复用空闲连接，点击才标记已读', async t => {
+  const { account, read, clients, store } = setup(t, 'reader-share');
+  await fetchImapMessage(account, { folder: 'INBOX', uid: 7, prefetch: true });
+  assert.equal(store.mock.callCount(), 0);
+  await read(8);
+  assert.equal(store.mock.callCount(), 1);
+  assert.equal(clients.length, 1);
+});

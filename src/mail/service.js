@@ -1,3 +1,4 @@
+import { connectionIssue } from './imap-connect.js';
 import { networkFor } from './network.js';
 import { verifyImapConnection } from './imap.js';
 import * as imapApi from './imap.js';
@@ -152,9 +153,9 @@ export class MailService {
       throw new Error('账户信息不完整，无法验证连接。');
     }
 
-    const network = networkFor(account, this.#configStore?.getPreferences?.().settings);
+    const network = await networkFor(account, this.#configStore?.getPreferences?.().settings);
     const timeoutMs = network.timeoutMs || this.#timeoutMs;
-    const credentials = { ...network, user: account.email, pass: account.secret, timeoutMs };
+    const credentials = { ...network, accountId: account.id, user: account.email, pass: account.secret, timeoutMs };
     try {
       await withTimeout(this.#imapVerify({ ...account.imap, ...credentials }), timeoutMs, 'IMAP');
     } catch (error) {
@@ -171,6 +172,7 @@ export class MailService {
   }
 
   #describeError(error, stage, account, timeoutMs) {
+    if (stage === 'IMAP' && !isAuthError(error) && connectionIssue(error)) return 'IMAP ' + connectionIssue(error);
     const hint = PROVIDER_HINTS[account.provider] || PROVIDER_HINTS.custom;
     if (isTimeoutError(error)) {
       const seconds = Math.round(timeoutMs / 1000);
@@ -186,17 +188,22 @@ export class MailService {
     return detail ? `${stage} 连接失败：${detail}。${hint}` : `${stage} 连接失败，请检查网络与服务器设置。${hint}`;
   }
 
-  #requireAccount(accountId) {
+  async #requireAccount(accountId) {
     if (!this.#configStore) {
       throw new MailError(500, '邮件服务未初始化账户存储。');
     }
     const account = this.#configStore.getAccountWithSecret(accountId);
     if (!account) throw new MailError(404, '账户不存在。');
-    return { ...account, network: networkFor(account, this.#configStore.getPreferences?.().settings) };
+    return { ...account, network: await networkFor(account, this.#configStore.getPreferences?.().settings) };
   }
 
   #mapImapError(error, action, account) {
     if (error instanceof MailError) return error;
+    const issue = connectionIssue(error);
+    if (issue && !isAuthError(error)) {
+      const target = account.provider === 'gmail' ? 'imap.gmail.com:993 的' : '';
+      return new MailError(502, 'IMAP ' + issue + '，请检查' + target + '网络与代理设置。');
+    }
     if (isTimeoutError(error)) {
       const seconds = Math.round((account?.network?.timeoutMs || this.#mailTimeoutMs) / 1000);
       const hint = account?.provider === 'gmail'
@@ -236,13 +243,13 @@ export class MailService {
     return new MailError(502, '邮件发送失败，请稍后重试。');
   }
 
-  watchInbox(accountId, signal, notify) {
-    const account = this.#requireAccount(accountId);
+  async watchInbox(accountId, signal, notify) {
+    const account = await this.#requireAccount(accountId);
     return imapApi.watchImapInbox(account, account.network.timeoutMs || this.#mailTimeoutMs, signal, notify);
   }
 
   async listFolders(accountId, { inboxOnly = false, signal } = {}) {
-    const account = this.#requireAccount(accountId);
+    const account = await this.#requireAccount(accountId);
     try {
       return await this.#imap.listFolders(account, { timeoutMs: account.network.timeoutMs || this.#mailTimeoutMs, inboxOnly, signal });
     } catch (error) {
@@ -253,7 +260,7 @@ export class MailService {
 
   async listMessages(accountId, request = {}, { signal, background } = {}) {
     const { folder, page, pageSize, search, unreadOnly, flaggedOnly, filters, sync, headerPage } = request;
-    const account = this.#requireAccount(accountId);
+    const account = await this.#requireAccount(accountId);
     const normalized = {
       folder: normalizeFolder(folder),
       page: normalizeInteger(page, 1, '页码'),
@@ -295,7 +302,7 @@ export class MailService {
   }
 
   async getMessage(accountId, { folder, uid, peek = false, allowRemoteImages = false, validity, prefetch, compact } = {}, { signal } = {}) {
-    const account = this.#requireAccount(accountId);
+    const account = await this.#requireAccount(accountId);
     const normalized = {
       folder: normalizeFolder(folder),
       uid: normalizeUid(uid),
@@ -314,7 +321,7 @@ export class MailService {
   }
 
   async getRawMessage(accountId, { validity, folder, uid } = {}) {
-    const account = this.#requireAccount(accountId);
+    const account = await this.#requireAccount(accountId);
     const normalized = {
       ...(validity ? { validity } : {}),
       folder: normalizeFolder(folder),
@@ -328,7 +335,7 @@ export class MailService {
   }
 
   async setMessageFlags(accountId, { validity, folder, uid, seen, flagged } = {}) {
-    const account = this.#requireAccount(accountId);
+    const account = await this.#requireAccount(accountId);
     const normalized = {
       ...(validity ? { validity } : {}),
       folder: normalizeFolder(folder),
@@ -347,7 +354,7 @@ export class MailService {
   }
 
   async setMessageFlagsBatch(accountId, { validity, folder, uids, seen, flagged } = {}) {
-    const account = this.#requireAccount(accountId);
+    const account = await this.#requireAccount(accountId);
     const normalized = {
       ...(validity ? { validity } : {}),
       folder: normalizeFolder(folder),
@@ -366,7 +373,7 @@ export class MailService {
   }
 
   async deleteMessage(accountId, { validity, folder, uid, permanent = false } = {}) {
-    const account = this.#requireAccount(accountId);
+    const account = await this.#requireAccount(accountId);
     const normalized = {
       ...(validity ? { validity } : {}),
       folder: normalizeFolder(folder),
@@ -381,7 +388,7 @@ export class MailService {
   }
 
   async deleteMessages(accountId, { validity, folder, uids, permanent = false } = {}) {
-    const account = this.#requireAccount(accountId);
+    const account = await this.#requireAccount(accountId);
     const normalized = {
       ...(validity ? { validity } : {}),
       folder: normalizeFolder(folder),
@@ -396,7 +403,7 @@ export class MailService {
   }
 
   async moveMessages(accountId, { validity, folder, uids, target } = {}) {
-    const account = this.#requireAccount(accountId);
+    const account = await this.#requireAccount(accountId);
     const destination = typeof target === 'string' ? target.trim() : '';
     if (!destination) throw new MailError(400, '请选择目标文件夹。');
     const normalized = {
@@ -416,7 +423,7 @@ export class MailService {
   }
 
   async markFolderRead(accountId, { folder } = {}) {
-    const account = this.#requireAccount(accountId);
+    const account = await this.#requireAccount(accountId);
     const normalizedFolder = normalizeFolder(folder);
     try {
       return await this.#imap.markFolderRead(account, { folder: normalizedFolder }, {
@@ -428,7 +435,7 @@ export class MailService {
   }
 
   async moveMessage(accountId, { validity, folder, uid, target } = {}) {
-    const account = this.#requireAccount(accountId);
+    const account = await this.#requireAccount(accountId);
     const destination = typeof target === 'string' ? target.trim() : '';
     if (!destination) throw new MailError(400, '请选择目标文件夹。');
     const normalized = {
@@ -448,7 +455,7 @@ export class MailService {
   }
 
   async downloadAttachment(accountId, { validity, folder, uid, index, part } = {}) {
-    const account = this.#requireAccount(accountId);
+    const account = await this.#requireAccount(accountId);
     const normalized = {
       ...(validity ? { validity } : {}),
       folder: normalizeFolder(folder),
@@ -464,7 +471,7 @@ export class MailService {
   }
 
   async sendMessage(accountId, { to, cc, bcc, subject, text, attachments = [] } = {}) {
-    const account = this.#requireAccount(accountId);
+    const account = await this.#requireAccount(accountId);
     const normalizedTo = normalizeAddressField(to);
     const normalizedCc = normalizeAddressField(cc);
     const normalizedBcc = normalizeAddressField(bcc);

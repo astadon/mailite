@@ -21,7 +21,7 @@ function firstVisibleRow(list) {
   return null;
 }
 
-export function reconcileMessages(list, messages, { create, sync, appendFrom, keepPosition }) {
+function reconcileRows(list, messages, { create, sync, appendFrom, keepPosition }) {
   // mergePage 保留原有顺序和对象，只追加未出现的 UID。
   if (appendFrom != null && list.childElementCount === appendFrom) {
     const tail = document.createDocumentFragment();
@@ -71,4 +71,90 @@ export function reconcileMessages(list, messages, { create, sync, appendFrom, ke
     const offset = anchor.item.getBoundingClientRect().top - list.getBoundingClientRect().top;
     list.scrollTop += offset - anchor.offset;
   }
+}
+
+// 普通列表保留原生 DOM。长列表仅挂载视口两侧各一屏，以伪元素维持滚动范围。
+const windows = new WeakMap();
+const threshold = 240;
+function rowStep() {
+  const { density, snippets } = document.documentElement.dataset;
+  const padding = density === 'compact' ? 10 : density === 'loose' ? 32 : 20;
+  const lines = snippets === '0' ? 17 : snippets === '2' ? 52 : 35;
+  const minimum = snippets === '0' ? 54 : density === 'compact' ? 60 : density === 'loose' ? 88 : 74;
+  return Math.max(minimum, 18 + lines + padding) + 3;
+}
+
+export function resetMessageWindow(list) {
+  const view = windows.get(list);
+  if (!view) return;
+  for (const row of list.children) {
+    row.removeAttribute('aria-posinset');
+    row.removeAttribute('aria-setsize');
+  }
+  view.observer.disconnect();
+  list.removeEventListener('scroll', view.scroll);
+  windows.delete(list);
+  list.style.removeProperty('--before-rows');
+  list.style.removeProperty('--after-rows');
+  list.style.removeProperty('--row-height');
+  list.classList.remove('windowed');
+}
+
+function paintWindow(list, view, top, force = false) {
+  const step = rowStep();
+  const count = view.messages.length;
+  const visible = Math.max(8, Math.ceil(list.clientHeight / step));
+  const first = Math.max(0, Math.min(count - visible, Math.floor(top / step)));
+  const start = Math.max(0, first - visible);
+  const end = Math.min(count, first + 2 * visible + 1);
+  if (!force && view.step === step && start === view.start && end === view.end) return;
+  Object.assign(view, { step, start, end });
+  list.style.setProperty('--row-height', (step - 3) + 'px');
+  list.style.setProperty('--before-rows', start * step + 'px');
+  list.style.setProperty('--after-rows', (count - end) * step + 'px');
+  reconcileRows(list, view.messages.slice(start, end), view.options);
+  let index = start;
+  for (const row of list.children) {
+    row.setAttribute('aria-posinset', String(++index));
+    row.setAttribute('aria-setsize', String(count));
+  }
+  list.scrollTop = top;
+}
+
+export function revealMessage(list, index) {
+  const view = windows.get(list);
+  if (!view || index < 0) return;
+  const offset = index * view.step;
+  if (offset < list.scrollTop || offset + view.step > list.scrollTop + list.clientHeight) {
+    paintWindow(list, view, Math.max(0, offset - Math.floor(list.clientHeight / 2)), true);
+  }
+}
+
+export function reconcileMessages(list, messages, options) {
+  let view = windows.get(list);
+  if (messages.length <= threshold) {
+    resetMessageWindow(list);
+    reconcileRows(list, messages, options);
+    return;
+  }
+  let top = list.scrollTop;
+  if (!view) {
+    view = { step: rowStep() };
+    view.scroll = () => paintWindow(list, view, list.scrollTop);
+    view.observer = new ResizeObserver(() => {
+      if (windows.get(list) === view) paintWindow(list, view, list.scrollTop * rowStep() / view.step);
+    });
+    view.observer.observe(list);
+    list.addEventListener('scroll', view.scroll, { passive: true });
+    list.classList.add('windowed');
+    windows.set(list, view);
+  } else if (options.keepPosition && top > 1) {
+    const first = Math.floor(top / view.step);
+    const anchor = view.messages[first];
+    const index = anchor && messages.findIndex(row => row.uid === anchor.uid);
+    if (index >= 0) top = index * rowStep() + (top % view.step);
+  }
+  view.messages = messages;
+  view.options = { create: options.create, sync: options.sync };
+  paintWindow(list, view, top, true);
 }

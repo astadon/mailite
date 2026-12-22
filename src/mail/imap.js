@@ -70,6 +70,7 @@ export async function watchImapInbox(account, timeoutMs, signal, notify) {
 function accountCredentials(account, timeoutMs) {
   return {
     ...account.network,
+    accountId: account.id,
     host: account.imap.host,
     port: account.imap.port,
     secure: account.imap.secure,
@@ -184,6 +185,9 @@ async function acquirePoolEntry(account, timeoutMs, channel, signal, priority = 
   signal?.throwIfAborted();
   const key = poolKey(account, channel);
   let entry = imapPool.get(key);
+  if (entry?.state === 'connecting') {
+    scheduleConnection.promote(entry.handshake.signal, priority);
+  }
   // 新点击可能在上一请求的断开通知之前到达，不让它排在旧 FETCH 后面。
   if (channel === 'reader' && entry?.state === 'open' && entry.active > 0) {
     entry.retired = true;
@@ -255,9 +259,16 @@ function releasePoolEntry(entry) {
 /** 同一条连接允许并发命令，邮箱锁由 ImapFlow 内部排队协调；空闲 5 分钟后自动登出释放。 */
 async function withImapClient(account, fn, { timeoutMs = IMAP_TIMEOUT_MS, channel = 'mail', signal, priority } = {}) {
   const entry = await acquirePoolEntry(account, timeoutMs, channel, signal, priority);
+  // 只有当前读取独占连接时才中断正在执行的命令，避免影响并发写入。
+  const cancel = () => {
+    if (entry.active === 1 && entry.state === 'open') discardConnection(entry);
+  };
+  signal?.addEventListener('abort', cancel, { once: true });
   try {
+    signal?.throwIfAborted();
     return await fn(entry.client);
   } finally {
+    signal?.removeEventListener('abort', cancel);
     releasePoolEntry(entry);
   }
 }
@@ -843,7 +854,7 @@ function attachmentMetadata(parsed) {
 }
 
 // 正文独占 reader 通道。只对复用连接上的只读阶段做一次断线恢复。
-function discardReader(entry) {
+function discardConnection(entry) {
   entry.state = 'closed';
   dropPoolEntry(entry);
   entry.client.close();
@@ -865,11 +876,14 @@ async function probeReader(client) {
 
 async function withReader(account, { signal, timeoutMs = IMAP_TIMEOUT_MS, prefetch }, read) {
   for (let attempt = 0; ; attempt++) {
-    const entry = await acquirePoolEntry(account, timeoutMs, prefetch ? 'prefetch' : 'reader', signal, prefetch ? 3 : 0);
+    // 空闲预读和点击共用读信连接，忙碌时前台可直接换用新连接。
+    const current = imapPool.get(poolKey(account, 'reader'));
+    if (prefetch && current?.active) throw new DOMException('正在前台读信', 'AbortError');
+    const entry = await acquirePoolEntry(account, timeoutMs, 'reader', signal, prefetch ? 3 : 0);
     const reused = entry.lastRead != null;
     let canReplay = reused && !attempt && account.network?.retries !== 0;
     const cancel = () => {
-      if (entry.active === 1 && entry.state === 'open') discardReader(entry);
+      if (entry.active === 1 && entry.state === 'open') discardConnection(entry);
     };
     signal?.addEventListener('abort', cancel, { once: true });
     try {

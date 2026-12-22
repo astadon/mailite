@@ -264,6 +264,7 @@ export function openSettings(ctx) {
         block('阅读|Reading');
         field('seenDelay','标记为已读|Mark read',{0:'立即|Immediately',3:'3 s',5:'5 s',[-1]:'手动|Manually'});
         field('remote','自动加载远程图片|Load remote images',null,'远程图片可能向发件人透露打开记录|Remote images may reveal opens');
+        field('imageCache','临时缓存远程图片|Cache remote images in memory',null,'自动加载和正文缓存开启时，最多在内存中保留 3 封图文邮件，5 分钟后释放。|Keep up to 3 illustrated messages in memory for 5 minutes when automatic loading and message caching are on.');
         field('darkMail','正文适配深色模式|Dark mode for messages');
         field('position','记忆阅读位置|Remember scroll position');
         field('oldest','最早的邮件优先|Oldest first');
@@ -341,13 +342,35 @@ export function openSettings(ctx) {
         field('prefetch','空闲时预加载正文|Preload messages when idle');
         field('diskCache','加密本地缓存|Encrypted local cache',{0:off,...options([100,250,500,1024],' MB')});
         block('连接诊断|Diagnostics');
-        action('收信连接|Incoming connections','重新连接|Reconnect',ctx.reconnect);
+        const stats = api.networkStats().catch(() => ({}));
+        action('收信连接|Incoming connections','重新连接|Reconnect',async () => {
+          await ctx.reconnect();
+          if (dialog.isConnected) render(true);
+        });
         if (!accounts().length) group.append(el('p','pref-note',tr('添加邮箱后可测试连接|Add an account to test connectivity')));
         for (const a of accounts()) {
           const mode = !navigator.onLine ? '离线|Offline' : !p.refresh || p.profiles[a.id]?.sync === false
             ? '手动同步|Manual' : ctx.listening(a.id) ? '实时监听|Live' : '定时同步|Polling';
           action(a.email,'检测|Test',e=>diagnose(a,e.currentTarget),
             ctx.results.get(a.id) || [tr(mode), tr('上次同步|Last sync') + ' ' + ctx.lastSync(a.id)].join(' · '));
+          const details = el('p', 'pref-note');
+          const reads = ctx.readStats(a.id);
+          group.append(details);
+          stats.then(data => {
+            const connection = data[a.id];
+            const parts = [];
+            if (connection?.route) {
+              const routes = { direct: '直连|Direct', proxy: '代理|Proxy', fallback: '备用代理|Fallback proxy' };
+              parts.push(tr(routes[connection.route]) + ' ' + connection.elapsed + ' ms');
+            }
+            if (connection?.issue) parts.push(connection.issue);
+            if (reads) {
+              parts.push(tr('平均读信|Average read') + ' ' + reads.average + ' ms');
+              parts.push(tr('缓存命中率|Cache hits') + ' ' + reads.percent + '% (' + reads.count + ')');
+            }
+            if (parts.length) details.textContent = parts.join(' · ');
+            else details.remove();
+          });
         }
         break;
       case 7: {

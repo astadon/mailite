@@ -24,9 +24,14 @@ export async function mapLimited(items, limit, task) {
 }
 
 // 以邮箱代次隔离 UID，保留跨文件夹的正文。
-export function createReaderCache(fetchMessage, { ttl = 900000, capacity = 50 } = {}) {
+export function createReaderCache(fetchMessage, { ttl = 900000, capacity = 50, maxBytes = 16 * 1024 * 1024 } = {}) {
   const entries = new Map();
   let generation = 0;
+  let bytes = 0;
+  function remove(key) {
+    bytes -= entries.get(key)?.size || 0;
+    entries.delete(key);
+  }
   const revisions = new Map();
   const fetchOnce = singleFlight((key, id, options) => fetchMessage(id, options));
   const keyFor = (id, { folder, validity, uid, allowRemoteImages }) =>
@@ -36,37 +41,47 @@ export function createReaderCache(fetchMessage, { ttl = 900000, capacity = 50 } 
     if (options.force || !row || (!row.seen && !options.validity)) return null;
     const key = keyFor(id, options);
     const cached = entries.get(key);
-    if (!cached || cached.expires <= Date.now()) return null;
+    if (!cached) return null;
+    if (cached.expires <= Date.now()) {
+      remove(key);
+      return null;
+    }
     entries.delete(key);
     entries.set(key, cached);
     return { ...cached.message, fromCache: true, seen: Boolean(row.seen), flagged: Boolean(row.flagged) };
   }
 
   return {
-    bytes: () => new Blob([JSON.stringify([...entries.values()])]).size - 2,
+    bytes: () => bytes,
     getCached,
     clear(id) {
       if (id) {
         revisions.set(id, (revisions.get(id) || 0) + 1);
-        for (const key of entries.keys()) if (JSON.parse(key)[1] === id) entries.delete(key);
+        for (const key of entries.keys()) if (JSON.parse(key)[1] === id) remove(key);
         return;
       }
       revisions.clear();
       generation++;
       entries.clear();
+      bytes = 0;
     },
     async read(id, options, row) {
       const cached = getCached(id, options, row);
       if (cached) return cached;
       const key = keyFor(id, options);
-      entries.delete(key);
+      remove(key);
       // A → B → A 时，不能让最后一次点击复用已取消的第一次请求。
       const message = options.signal ? await fetchMessage(id, options) : await fetchOnce(key, id, options);
       options.signal?.throwIfAborted();
       if (ttl && key === keyFor(id, options) && (message.seen || options.validity) &&
           (message.html?.length || 0) + (message.text?.length || 0) <= 512 * 1024) {
-        entries.set(key, { message: { ...message }, expires: Date.now() + ttl });
-        if (entries.size > capacity) entries.delete(entries.keys().next().value);
+        const size = 2 * JSON.stringify(message).length;
+        remove(key);
+        if (size <= maxBytes) {
+          bytes += size;
+          entries.set(key, { message: { ...message }, expires: Date.now() + ttl, size });
+          while (entries.size > capacity || bytes > maxBytes) remove(entries.keys().next().value);
+        }
       }
       return message.fromCache ? { ...message, seen: !!row?.seen, flagged: !!row?.flagged } : { ...message };
     },

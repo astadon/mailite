@@ -18,6 +18,7 @@ test('重启后读取加密缓存，隔离账号、图片权限、文件夹代�
   db.saveList('a', folder, { validity: '1', total: 2, messages: [message] });
   db.saveList('a', folder, { validity: '1', total: 2, messages: [{ uid: 8 }] }, 9);
   db.saveList('a', folder, { validity: '1', previews: [{ uid: 9, snippet: 'snippet' }] });
+  db.saveList('a', folder, { validity: '1', total: 2, messages: [8, 9].map(uid => ({ uid, unchanged: true })) });
   db.body('a', folder, '1', 9, false, message);
   db.close();
   assert.equal(readFileSync(join(dataDir,'mail-cache.sqlite')).includes('sensitive-'), false);
@@ -59,4 +60,48 @@ test('前台建连可越过排队的预取，取消排队任务后释放名额',
   finish();
   await Promise.all([first, queued]);
   assert.deepEqual(order, ['read', 'prefetch']);
+});
+
+test('旧加密列表按需迁移，修改标志只重写对应邮件，分页和删除保留边界', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'mailite-upgrade-'));
+  const store = new ConfigStore({ dataDir });
+  let cache = openMailCache(store);
+  t.after(() => { cache?.close(); rmSync(dataDir, { recursive: true, force: true }); });
+  if (!cache) return t.skip('未安装可选 SQLite 驱动');
+  cache.close();
+  const { createHash } = await import('node:crypto');
+  const { default: Database } = await import('better-sqlite3');
+  const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+  const key = ['a', digest('INBOX'), 'list', ''];
+  const data = { validity: '8', total: 4, messages: [4,3,2,1].map(uid => ({ uid, seen: false })) };
+  const payload = store.encryptSecret(JSON.stringify({ key: digest(key), data }));
+  const db = new Database(join(dataDir, 'mail-cache.sqlite'));
+  db.prepare('INSERT INTO entries VALUES (?,?,?,?,?,?,?,?)').run(...key, Date.now(), payload.length, 4, payload);
+  db.close();
+  cache = openMailCache(store);
+  assert.deepEqual(cache.snapshot('a', 'INBOX', 2).list.messages.map(m => m.uid), [4,3]);
+  const encrypt = t.mock.method(store, 'encryptSecret');
+  cache.change('a', 'INBOX', [2], { seen: true });
+  assert.equal(encrypt.mock.callCount(), 1);
+  assert.deepEqual(cache.snapshot('a', 'INBOX', 2, 3).list.messages.map(m => m.uid), [3,2,1]);
+  cache.change('a', 'INBOX', [3]);
+  const result = cache.snapshot('a', 'INBOX').list;
+  assert.equal(result.total, 3);
+  assert.equal(result.messages[1].seen, true);
+});
+
+test('前台接手排队的后台连接时提升优先级，只执行一次握手', async () => {
+  const schedule = createScheduler();
+  const { signal } = new AbortController();
+  let finish;
+  const held = new Promise(resolve => { finish = resolve; });
+  const active = schedule(() => held, { concurrency: 1, priority: 2 });
+  let calls = 0;
+  const queued = schedule(() => ++calls, { concurrency: 1, priority: 3, signal });
+  schedule.promote(signal, 1);
+  await Promise.resolve();
+  assert.equal(calls, 1);
+  finish();
+  await Promise.all([active, queued]);
+  assert.equal(calls, 1);
 });

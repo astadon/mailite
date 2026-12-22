@@ -13,12 +13,18 @@ function canTryNext(error) {
     ['ENETUNREACH', 'EHOSTUNREACH', 'ECONNREFUSED', 'ETIMEDOUT', 'EADDRNOTAVAIL'].includes(error.code));
 }
 
-async function preferredAddresses(host, timeoutMs, resolve, family) {
+async function preferredAddresses(host, timeoutMs, resolve, family, signal) {
   let timer;
+  let abort;
   try {
     const records = await Promise.race([
       resolve(host, { all: true }),
-      new Promise((_, reject) => { timer = setTimeout(() => reject(timeoutError()), timeoutMs); }),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(timeoutError()), timeoutMs);
+        abort = () => reject(signal.reason);
+        signal?.addEventListener('abort', abort, { once: true });
+        if (signal?.aborted) abort();
+      }),
     ]);
     if (family) records.sort((a,b) => Number(b.family === family) - Number(a.family === family));
     const unique = [...new Set(records.map(record => record.address))];
@@ -27,6 +33,7 @@ async function preferredAddresses(host, timeoutMs, resolve, family) {
     return [unique[0], alternate?.address ?? unique[1]].filter(Boolean);
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
   }
 }
 
@@ -87,17 +94,32 @@ function firstSecureSocket(addresses, options, timeout, dial, preferred) {
 }
 
 const recent = new Map();
-export function forgetAddresses() { recent.clear(); }
+const diagnostics = new Map();
+export function connectionStats(id) { return diagnostics.get(id); }
+export function removeStats(id) { diagnostics.delete(id); recent.delete(id); }
+
+export function connectionIssue(error) {
+  if (error?.authenticationFailed) return '认证失败';
+  if (error?.code === 'GREETING_TIMEOUT') return '服务器问候超时';
+  if (error?.stage === 'dns' || ['ENOTFOUND', 'EAI_AGAIN'].includes(error?.code)) return 'DNS 解析失败';
+  if (/CERT|TLS|SSL/.test(error?.code || '')) return 'TLS 握手失败';
+  if (error?.stage === 'tls') return error.code === 'CONNECT_TIMEOUT' ? 'TCP/TLS 连接超时' : 'TCP/TLS 连接失败';
+  if (error?.stage === 'proxy' || error?.code === 'ProxyError') return '代理线路连接失败';
+  return '';
+}
+export function forgetAddresses() { recent.clear(); diagnostics.clear(); }
 
 export async function connectImap(options, createClient, resolve = lookup, dial = dialTls) {
   const { host, timeoutMs, signal } = options;
-  const deadline = performance.now() + timeoutMs;
+  const started = performance.now();
+  const deadline = started + timeoutMs;
+  const key = options.accountId || host;
   const gmail = host === 'imap.gmail.com' && options.secure && options.port === 993;
   const family = options.ip === 'ipv4' ? 4 : options.ip === 'ipv6' ? 6 : 0;
   const retries = options.retries ?? 0;
   const fallback = !options.proxy && options.fallbackProxy;
   const rounds = retries + 1 + Number(Boolean(fallback));
-  const lastGood = recent.get(host);
+  const lastGood = recent.get(key);
   for (let round = 0; round < rounds; round++) {
     signal?.throwIfAborted();
     const last = round === rounds - 1;
@@ -107,9 +129,11 @@ export async function connectImap(options, createClient, resolve = lookup, dial 
     const budget = last ? remaining : Math.min(5000, Math.ceil(remaining / (rounds - round)));
     const end = performance.now() + budget;
     let socket, client;
+    let stage = proxy ? 'proxy' : 'dns';
     const cancel = () => client?.close();
     try {
-      let addresses = !proxy && (gmail || family) ? await preferredAddresses(host, budget, resolve, family) : [];
+      let addresses = !proxy && (gmail || family) ? await preferredAddresses(host, budget, resolve, family, signal) : [];
+      stage = proxy ? 'proxy' : 'connect';
       if (!addresses.length) addresses = [host];
       const preferred = !round && gmail && lastGood?.expires > Date.now() && addresses.includes(lastGood.address);
       if (preferred) {
@@ -120,9 +144,11 @@ export async function connectImap(options, createClient, resolve = lookup, dial 
       const available = Math.ceil(end - performance.now());
       if (available <= 0) throw timeoutError();
       if (gmail && !proxy && options.retries !== 0 && addresses.length > 1) {
+        stage = 'tls';
         socket = await firstSecureSocket(addresses, options, available, dial, preferred);
       }
       signal?.throwIfAborted();
+      if (socket) stage = 'greeting';
       const address = socket ? host : addresses[0];
       client = createClient({
         ...options, host: address, proxy,
@@ -138,13 +164,26 @@ export async function connectImap(options, createClient, resolve = lookup, dial 
       await client.connect();
       signal?.throwIfAborted();
       if (gmail && !proxy && resolve === lookup) {
-        recent.set(host, { address: socket?.remoteAddress || address, expires: Date.now() + 120000 });
+        recent.set(key, { address: socket?.remoteAddress || address, expires: Date.now() + 120000 });
+      }
+      if (options.accountId) {
+        diagnostics.set(key, {
+          elapsed: Math.round(performance.now() - started),
+          route: proxy ? (options.proxy ? 'proxy' : 'fallback') : 'direct',
+        });
       }
       return client;
     } catch (error) {
+      if (error instanceof Error && !signal?.aborted && !error.authenticationFailed) error.stage = stage;
       client?.close();
       socket?.destroy();
-      if (socket || last || !canTryNext(error)) throw error;
+      if (socket || last || !canTryNext(error)) {
+        if (options.accountId && !signal?.aborted) {
+          const previous = diagnostics.get(key);
+          diagnostics.set(key, { ...previous, issue: connectionIssue(error) || '连接失败' });
+        }
+        throw error;
+      }
       signal?.throwIfAborted();
       await delay(Math.min(200 * 2 ** round, Math.floor((deadline - performance.now()) / 8)), undefined, { signal });
     } finally {
