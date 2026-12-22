@@ -107,6 +107,7 @@ function normalizeAddressField(value) {
  * 邮件业务门面：协议细节在 imap.js / smtp.js 中，本类负责账户解密、参数校验与中文错误映射。
  */
 export class MailService {
+  supportsPrefetch = true;
   #configStore;
   #imapVerify;
   #smtpVerify;
@@ -250,7 +251,7 @@ export class MailService {
     }
   }
 
-  async listMessages(accountId, request = {}, { signal } = {}) {
+  async listMessages(accountId, request = {}, { signal, background } = {}) {
     const { folder, page, pageSize, search, unreadOnly, flaggedOnly, filters, sync, headerPage } = request;
     const account = this.#requireAccount(accountId);
     const normalized = {
@@ -286,19 +287,22 @@ export class MailService {
       throw new MailError(400, `每页数量必须在 1-${MAX_PAGE_SIZE} 之间。`);
     }
     try {
-      return await this.#imap.listMessages(account, normalized, { timeoutMs: account.network.timeoutMs || this.#mailTimeoutMs, signal });
+      return await this.#imap.listMessages(account, normalized, { ...(background ? { priority: 4 } : {}), timeoutMs: account.network.timeoutMs || this.#mailTimeoutMs, signal });
     } catch (error) {
       if (signal?.aborted) throw error;
       throw this.#mapImapError(error, '获取邮件列表', account);
     }
   }
 
-  async getMessage(accountId, { folder, uid, peek = false, allowRemoteImages = false } = {}, { signal } = {}) {
+  async getMessage(accountId, { folder, uid, peek = false, allowRemoteImages = false, validity, prefetch, compact } = {}, { signal } = {}) {
     const account = this.#requireAccount(accountId);
     const normalized = {
       folder: normalizeFolder(folder),
       uid: normalizeUid(uid),
-      ...(peek ? { peek: true } : {}),
+      ...(peek || prefetch ? { peek: true } : {}),
+      ...(validity ? { validity } : {}),
+      ...(prefetch ? { prefetch: true } : {}),
+      ...(compact ? { compact: true } : {}),
       allowRemoteImages: Boolean(allowRemoteImages),
     };
     try {
@@ -309,9 +313,10 @@ export class MailService {
     }
   }
 
-  async getRawMessage(accountId, { folder, uid } = {}) {
+  async getRawMessage(accountId, { validity, folder, uid } = {}) {
     const account = this.#requireAccount(accountId);
     const normalized = {
+      ...(validity ? { validity } : {}),
       folder: normalizeFolder(folder),
       uid: normalizeUid(uid),
     };
@@ -322,9 +327,10 @@ export class MailService {
     }
   }
 
-  async setMessageFlags(accountId, { folder, uid, seen, flagged } = {}) {
+  async setMessageFlags(accountId, { validity, folder, uid, seen, flagged } = {}) {
     const account = this.#requireAccount(accountId);
     const normalized = {
+      ...(validity ? { validity } : {}),
       folder: normalizeFolder(folder),
       uid: normalizeUid(uid),
       seen: typeof seen === 'boolean' ? seen : undefined,
@@ -340,9 +346,10 @@ export class MailService {
     }
   }
 
-  async setMessageFlagsBatch(accountId, { folder, uids, seen, flagged } = {}) {
+  async setMessageFlagsBatch(accountId, { validity, folder, uids, seen, flagged } = {}) {
     const account = this.#requireAccount(accountId);
     const normalized = {
+      ...(validity ? { validity } : {}),
       folder: normalizeFolder(folder),
       uids: normalizeUidList(uids),
       seen: typeof seen === 'boolean' ? seen : undefined,
@@ -358,9 +365,10 @@ export class MailService {
     }
   }
 
-  async deleteMessage(accountId, { folder, uid, permanent = false } = {}) {
+  async deleteMessage(accountId, { validity, folder, uid, permanent = false } = {}) {
     const account = this.#requireAccount(accountId);
     const normalized = {
+      ...(validity ? { validity } : {}),
       folder: normalizeFolder(folder),
       uid: normalizeUid(uid),
       permanent: Boolean(permanent),
@@ -372,9 +380,10 @@ export class MailService {
     }
   }
 
-  async deleteMessages(accountId, { folder, uids, permanent = false } = {}) {
+  async deleteMessages(accountId, { validity, folder, uids, permanent = false } = {}) {
     const account = this.#requireAccount(accountId);
     const normalized = {
+      ...(validity ? { validity } : {}),
       folder: normalizeFolder(folder),
       uids: normalizeUidList(uids),
       permanent: Boolean(permanent),
@@ -386,11 +395,12 @@ export class MailService {
     }
   }
 
-  async moveMessages(accountId, { folder, uids, target } = {}) {
+  async moveMessages(accountId, { validity, folder, uids, target } = {}) {
     const account = this.#requireAccount(accountId);
     const destination = typeof target === 'string' ? target.trim() : '';
     if (!destination) throw new MailError(400, '请选择目标文件夹。');
     const normalized = {
+      ...(validity ? { validity } : {}),
       folder: normalizeFolder(folder),
       uids: normalizeUidList(uids),
       target: destination,
@@ -417,11 +427,12 @@ export class MailService {
     }
   }
 
-  async moveMessage(accountId, { folder, uid, target } = {}) {
+  async moveMessage(accountId, { validity, folder, uid, target } = {}) {
     const account = this.#requireAccount(accountId);
     const destination = typeof target === 'string' ? target.trim() : '';
     if (!destination) throw new MailError(400, '请选择目标文件夹。');
     const normalized = {
+      ...(validity ? { validity } : {}),
       folder: normalizeFolder(folder),
       uid: normalizeUid(uid),
       target: destination,
@@ -436,12 +447,14 @@ export class MailService {
     }
   }
 
-  async downloadAttachment(accountId, { folder, uid, index } = {}) {
+  async downloadAttachment(accountId, { validity, folder, uid, index, part } = {}) {
     const account = this.#requireAccount(accountId);
     const normalized = {
+      ...(validity ? { validity } : {}),
       folder: normalizeFolder(folder),
       uid: normalizeUid(uid),
       index: normalizeAttachmentIndex(index),
+      ...(part ? { part } : {}),
     };
     try {
       return await this.#imap.downloadAttachment(account, normalized, { timeoutMs: account.network.timeoutMs || this.#mailTimeoutMs });

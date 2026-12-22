@@ -122,7 +122,7 @@ export function openSettings(ctx) {
       if (key === 'signature' || key === 'host') input.maxLength = key === 'host' ? 253 : 2000;
     }
     input.onchange = () => change(key, bool ? input.checked : typeof p[key] === 'number' ? Number(input.value) : input.value,
-      ['language','proxy','scope','quiet','privateNotice','pane'].includes(key));
+      ['language','proxy','fallbackProxy','scope','quiet','privateNotice','pane'].includes(key));
     return row(name,input,note);
   }
   const options = (values,unit='') => Object.fromEntries(values.map(n => [n,n+unit]));
@@ -318,11 +318,14 @@ export function openSettings(ctx) {
       case 6:
         block('收发代理|Mail proxy');
         field('proxy','代理方式|Proxy',{direct:'直连|Direct',system:'系统代理|System',http:'HTTP',socks5:'SOCKS5'});
-        if (p.proxy !== 'direct') {
+        if (p.proxy === 'direct') {
+          field('fallbackProxy','收信直连失败时使用系统代理|Use system proxy if direct IMAP fails');
+        }
+        if (p.proxy !== 'direct' || p.fallbackProxy) {
           field('scope','代理范围|Scope',{gmail:'仅 Gmail|Gmail only',all:'全部账号|All accounts',selected:'指定账号|Selected'});
           if (p.scope === 'selected') for (const a of accounts()) toggle(a.email,p.proxyAccounts.includes(a.id),on =>
             change('proxyAccounts',on ? [...p.proxyAccounts,a.id] : p.proxyAccounts.filter(id=>id!==a.id)));
-          if (p.proxy !== 'system') {
+          if (['socks5','http'].includes(p.proxy)) {
             field('host','代理主机|Host');
             field('port','端口|Port');
           } else group.append(el('p','pref-note',tr('读取系统静态代理或环境变量，不支持 PAC。|Static proxies and environment variables only. No PAC.')));
@@ -334,17 +337,33 @@ export function openSettings(ctx) {
         field('concurrency','后台并发账号数|Parallel accounts',options([1,2,3,4,5]));
         field('preload','切换账号预加载|Preload inboxes');
         field('listCache','列表缓存|List cache',options([1,5,15,30],' min'));
-        field('bodyCache','正文缓存|Message cache',{0:off,...minutes});
+        field('bodyCache','正文内存缓存|Message memory cache',{0:off,...minutes,15:'15 min'});
+        field('prefetch','空闲时预加载正文|Preload messages when idle');
+        field('diskCache','加密本地缓存|Encrypted local cache',{0:off,...options([100,250,500,1024],' MB')});
         block('连接诊断|Diagnostics');
+        action('收信连接|Incoming connections','重新连接|Reconnect',ctx.reconnect);
         if (!accounts().length) group.append(el('p','pref-note',tr('添加邮箱后可测试连接|Add an account to test connectivity')));
-        for (const a of accounts()) action(a.email,'检测|Test',e=>diagnose(a,e.currentTarget),ctx.results.get(a.id)||'IMAP + SMTP');
+        for (const a of accounts()) {
+          const mode = !navigator.onLine ? '离线|Offline' : !p.refresh || p.profiles[a.id]?.sync === false
+            ? '手动同步|Manual' : ctx.listening(a.id) ? '实时监听|Live' : '定时同步|Polling';
+          action(a.email,'检测|Test',e=>diagnose(a,e.currentTarget),
+            ctx.results.get(a.id) || [tr(mode), tr('上次同步|Last sync') + ' ' + ctx.lastSync(a.id)].join(' · '));
+        }
         break;
       case 7: {
         block('本机数据|Local data');
         const location = el('code','','…');
         row('存储位置|Location',location);
         api.settingsInfo().then(info=>location.textContent=info.dataDir).catch(()=>location.textContent='—');
-        action('邮件缓存|Mail cache','清除|Clear',()=>{ctx.clearCache();render(true);},ctx.cacheSize());
+        const used = el('span','','…');
+        row('本地邮件缓存|Local mail cache',used);
+        api.localMail({}).then(info => {
+          used.textContent = ((info.bytes || 0) / 1048576).toFixed(1) + ' MB';
+        }).catch(() => used.textContent = '—');
+        action('邮件缓存|Mail cache','清除|Clear',async()=>{await ctx.clearCache();render(true);},ctx.cacheSize());
+        for (const account of accounts()) {
+          action(account.email,'清除缓存|Clear cache',async()=>{await ctx.clearCache(account.id);render(true);});
+        }
         action('搜索记录|Search history','清除|Clear',ctx.clearSearch,'搜索仅保留在当前会话|Session only');
         action('最近联系人|Recent contacts','清除|Clear',ctx.clearContacts);
         field('privateNotice','隐藏通知详情|Hide notification details');

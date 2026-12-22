@@ -12,6 +12,7 @@ let push;
 let stopped = false;
 let requests = 0;
 let stalledRead;
+let unread = 0;
 let cancelled = false;
 const row = uid => ({
   uid, subject: '测试邮件 ' + uid, from: { name: '发件人', address: 'test@example.org' },
@@ -23,7 +24,7 @@ const service = {
     notify(total, true);
     return new Promise(resolve => signal.addEventListener('abort', () => { stopped = true; resolve(true); }));
   },
-  listFolders: () => [{ path: 'INBOX', unread: 0 }],
+  listFolders: () => [{ path: 'INBOX', unread }],
   listMessages(id, { page, pageSize, cursor, headerPage }) {
     requests++;
     const start = Number((cursor || headerPage)?.beforeUid || total + 1) - 1;
@@ -82,9 +83,11 @@ try {
   for (let i = 0; i < 40 && !stalledRead; i++) await new Promise(resolve => setTimeout(resolve, 50));
   assert.ok(stalledRead);
   const previousRequests = requests;
+  unread = 1;
   push(++total, false);
   await page.waitForTimeout(450);
   assert.equal(requests, previousRequests, '正文读取中暂缓实时刷新');
+  assert.match(await page.title(), /^\(1\)/, '读信时仍应更新未读数');
   await item(78).locator('.message-item').click();
   await page.getByText('正文内容 78', { exact: true }).waitFor();
   await item(83).waitFor({ state: 'attached' });

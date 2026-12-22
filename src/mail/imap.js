@@ -1,3 +1,4 @@
+import { planParts, readParts } from './parts.js';
 import { createHash } from 'node:crypto';
 
 import { ImapFlow } from 'imapflow';
@@ -5,7 +6,8 @@ import { simpleParser } from 'mailparser';
 
 import { sanitizeMailHtml } from '../security.js';
 import { MailError } from './errors.js';
-import { connectImap } from './imap-connect.js';
+import { scheduleConnection } from './scheduler.js';
+import { connectImap, forgetAddresses } from './imap-connect.js';
 import { searchWindow } from './search.js';
 
 export const IMAP_TIMEOUT_MS = 20000;
@@ -38,11 +40,11 @@ export async function watchImapInbox(account, timeoutMs, signal, notify) {
   signal.addEventListener('abort', stop, { once: true });
   try {
     signal.throwIfAborted();
-    await connectImap({ ...accountCredentials(account, timeoutMs), signal }, options => {
+    await scheduleConnection(() => connectImap({ ...accountCredentials(account, timeoutMs), signal }, options => {
       signal.throwIfAborted();
       client = createImapClient({ ...options, watch: true });
       return client;
-    });
+    }), { ...account.network, priority: 2, signal });
     signal.throwIfAborted();
     if (!client.capabilities.has('IDLE')) return false;
     const closed = new Promise(resolve => client.once('close', () => resolve(true)));
@@ -124,6 +126,16 @@ function closePoolEntry(entry) {
   }
 }
 
+export function resetConnections() {
+  forgetAddresses();
+  for (const entry of imapPool.values()) {
+    dropPoolEntry(entry);
+    entry.retired = true;
+    if (entry.active === 0 && entry.state === 'open') closePoolEntry(entry);
+    if (entry.active === 0 && entry.state === 'connecting') entry.handshake.abort();
+  }
+}
+
 function scheduleIdleClose(entry) {
   clearTimeout(entry.timer);
   entry.timer = setTimeout(() => {
@@ -134,7 +146,7 @@ function scheduleIdleClose(entry) {
   if (typeof entry.timer.unref === 'function') entry.timer.unref();
 }
 
-function createPoolEntry(account, timeoutMs, key, channel) {
+function createPoolEntry(account, timeoutMs, key, channel, priority) {
   const entry = {
     key,
     client: null,
@@ -142,7 +154,7 @@ function createPoolEntry(account, timeoutMs, key, channel) {
     active: 0,
     timer: null,
     connecting: null,
-    handshake: channel === 'reader' ? new AbortController() : null,
+    handshake: new AbortController(),
   };
   const onClosed = () => {
     entry.state = 'closed';
@@ -150,7 +162,8 @@ function createPoolEntry(account, timeoutMs, key, channel) {
   };
   const credentials = accountCredentials(account, timeoutMs);
   if (entry.handshake) credentials.signal = entry.handshake.signal;
-  entry.connecting = connectImap(credentials, createImapClient)
+  entry.connecting = scheduleConnection(() => connectImap(credentials, createImapClient),
+    { priority, concurrency: credentials.concurrency, signal: credentials.signal })
     .then(client => {
       entry.client = client;
       client.on('close', onClosed);
@@ -167,7 +180,7 @@ function createPoolEntry(account, timeoutMs, key, channel) {
   return entry;
 }
 
-async function acquirePoolEntry(account, timeoutMs, channel, signal) {
+async function acquirePoolEntry(account, timeoutMs, channel, signal, priority = 1) {
   signal?.throwIfAborted();
   const key = poolKey(account, channel);
   let entry = imapPool.get(key);
@@ -186,7 +199,7 @@ async function acquirePoolEntry(account, timeoutMs, channel, signal) {
     entry = null;
   }
   if (!entry) {
-    entry = createPoolEntry(account, timeoutMs, key, channel);
+    entry = createPoolEntry(account, timeoutMs, key, channel, priority);
     imapPool.set(key, entry);
   }
   // 握手中的等待者也持有连接。旧轮询取消时不能登出前台正在等待的连接。
@@ -240,8 +253,8 @@ function releasePoolEntry(entry) {
 }
 
 /** 同一条连接允许并发命令，邮箱锁由 ImapFlow 内部排队协调；空闲 5 分钟后自动登出释放。 */
-async function withImapClient(account, fn, { timeoutMs = IMAP_TIMEOUT_MS, channel = 'mail', signal } = {}) {
-  const entry = await acquirePoolEntry(account, timeoutMs, channel, signal);
+async function withImapClient(account, fn, { timeoutMs = IMAP_TIMEOUT_MS, channel = 'mail', signal, priority } = {}) {
+  const entry = await acquirePoolEntry(account, timeoutMs, channel, signal, priority);
   try {
     return await fn(entry.client);
   } finally {
@@ -251,7 +264,7 @@ async function withImapClient(account, fn, { timeoutMs = IMAP_TIMEOUT_MS, channe
 
 /** 连接 IMAP 并只读打开 INBOX，用于校验账户可用性。 */
 export async function verifyImapConnection({ timeoutMs = 15000, ...options }) {
-  const client = await connectImap({ ...options, timeoutMs }, createImapClient);
+  const client = await scheduleConnection(() => connectImap({ ...options, timeoutMs }, createImapClient), options);
   try {
     const lock = await client.getMailboxLock('INBOX', { readOnly: true });
     lock.release();
@@ -401,6 +414,7 @@ export function formatListMessage(message) {
     date: toIsoDate(message.internalDate || envelope.date),
     seen: Boolean(message.flags?.has('\\Seen')),
     flagged: Boolean(message.flags?.has('\\Flagged')),
+    ...(message.size ? { size: message.size } : {}),
     hasAttachments: hasAttachmentParts(message.bodyStructure),
     snippet: '',
   };
@@ -624,11 +638,11 @@ export async function listImapFolders(account, options = {}) {
       return ready.map((entry) => buildFolderEntry(entry));
     },
     // Gmail 标签较多时逐个 STATUS 会阻塞读信，目录使用独立的可复用连接。
-    account.provider === 'gmail' && !options.inboxOnly ? { ...options, channel: 'folders' } : options,
+    options.inboxOnly ? { ...options, priority: 2 } : account.provider === 'gmail' ? { ...options, channel: 'folders' } : options,
   );
 }
 
-const LIST_HEADERS = { uid: true, flags: true, envelope: true, internalDate: true, bodyStructure: true };
+const LIST_HEADERS = { size: true, uid: true, flags: true, envelope: true, internalDate: true, bodyStructure: true };
 
 // 高级搜索只显示邮件头，省去每封最多 8 KiB 的正文前缀和 MIME 解析。
 async function fetchListRows(client, range, { uid, headersOnly, signal }) {
@@ -775,7 +789,7 @@ export async function listImapMessages(account, request, options = {}) {
         lock.release();
       }
     },
-    options,
+    sync?.previews ? { ...options, priority: 3 } : options,
   );
 }
 
@@ -820,6 +834,7 @@ export function inlineCidImages(html, attachments = []) {
 function attachmentMetadata(parsed) {
   return (parsed.attachments || []).map((attachment, index) => ({
     index,
+    ...(attachment.part ? { part: attachment.part } : {}),
     filename: attachment.filename || `附件${index + 1}`,
     size: Number.isFinite(attachment.size) ? attachment.size : attachment.content?.length || 0,
     contentType: attachment.contentType || 'application/octet-stream',
@@ -848,9 +863,9 @@ async function probeReader(client) {
   }
 }
 
-async function withReader(account, { signal, timeoutMs = IMAP_TIMEOUT_MS }, read) {
+async function withReader(account, { signal, timeoutMs = IMAP_TIMEOUT_MS, prefetch }, read) {
   for (let attempt = 0; ; attempt++) {
-    const entry = await acquirePoolEntry(account, timeoutMs, 'reader', signal);
+    const entry = await acquirePoolEntry(account, timeoutMs, prefetch ? 'prefetch' : 'reader', signal, prefetch ? 3 : 0);
     const reused = entry.lastRead != null;
     let canReplay = reused && !attempt && account.network?.retries !== 0;
     const cancel = () => {
@@ -879,29 +894,47 @@ async function withReader(account, { signal, timeoutMs = IMAP_TIMEOUT_MS }, read
 }
 
 /** 获取整封邮件详情，将未读邮件标记为已读，并用 security 层消毒 HTML。 */
-export async function fetchImapMessage(account, { folder, uid, peek = false, allowRemoteImages = false }, options = {}) {
+export async function fetchImapMessage(account, { folder, uid, peek = false, allowRemoteImages = false, validity: expected, prefetch, compact }, options = {}) {
   const { signal } = options;
   let validity;
-  return withReader(account, options, async (client, stopReplay) => {
-    const lock = await client.getMailboxLock(folder);
+  return withReader(account, { ...options, prefetch }, async (client, stopReplay) => {
+    const lock = await client.getMailboxLock(folder, { readOnly: Boolean(peek || prefetch) });
     try {
       signal?.throwIfAborted();
       const current = client.mailbox?.uidValidity;
-      if (validity != null && current !== validity) throw new MailError(409, '文件夹已重建，请刷新列表。');
+      if ((expected && String(current) !== expected) || (validity != null && current !== validity)) {
+        throw new MailError(409, '文件夹已重建，请刷新列表。');
+      }
       validity = current;
-      const raw = await client.fetchOne(String(uid), { uid: true, flags: true, source: true }, { uid: true });
+      const query = compact && !prefetch ? { source: true } : { bodyStructure: true, envelope: true, size: true };
+      let raw = await client.fetchOne(String(uid), { uid: true, flags: true, ...query }, { uid: true });
+      signal?.throwIfAborted();
+      if (!raw) throw new MailError(404, '邮件不存在或已被删除。');
+      const plan = planParts(raw.bodyStructure);
+      if (prefetch && (plan ? plan.body.some(node => node.size > 524288) : raw.size > 524288)) {
+        throw new MailError(413, '大邮件按需读取。');
+      }
+      let parsed;
+      if (plan) {
+        try { parsed = await readParts(client, raw, plan, signal); }
+        catch (error) {
+          if (signal?.aborted || !client.usable || !['NO','BAD'].includes(error.responseStatus)) throw error;
+        }
+      }
+      if (!parsed) {
+        signal?.throwIfAborted();
+        if (!raw.source) {
+          if (prefetch && (!raw.size || raw.size > 524288)) throw new MailError(413, '大邮件按需读取。');
+          raw = await client.fetchOne(String(uid), { uid: true, flags: true, source: true }, { uid: true });
+        }
+        if (!raw?.source) throw new MailError(404, '邮件不存在或已被删除。');
+        parsed = await simpleParser(raw.source, { keepCidLinks: true, skipTextToHtml: true });
+      }
       signal?.throwIfAborted();
       stopReplay();
-      if (!raw || !raw.source) throw new MailError(404, '邮件不存在或已被删除。');
-
-      const parsed = await simpleParser(raw.source, {
-        keepCidLinks: true,
-        skipTextToHtml: true,
-      });
-      signal?.throwIfAborted();
       let seen = Boolean(raw.flags?.has('\\Seen'));
       const flagged = Boolean(raw.flags?.has('\\Flagged'));
-      if (!seen && !peek) {
+      if (!seen && !peek && !prefetch) {
         try {
           await client.messageFlagsAdd(String(uid), ['\\Seen'], { uid: true, silent: true });
           seen = true;
@@ -939,13 +972,20 @@ export async function fetchImapMessage(account, { folder, uid, peek = false, all
   });
 }
 
+function checkValidity(client, validity) {
+  if (validity && String(client.mailbox?.uidValidity) !== validity) {
+    throw new MailError(409, '文件夹已重建，请刷新后重新选择邮件。');
+  }
+}
+
 /** 获取整封邮件的原始 RFC822 内容，用于下载 .eml 原文。 */
-export async function fetchImapRawMessage(account, { folder, uid }, options = {}) {
+export async function fetchImapRawMessage(account, { validity, folder, uid }, options = {}) {
   return withImapClient(
     account,
     async (client) => {
       const lock = await client.getMailboxLock(folder, { readOnly: true });
       try {
+        checkValidity(client, validity);
         const raw = await client.fetchOne(
           String(uid),
           { uid: true, envelope: true, source: true },
@@ -962,12 +1002,13 @@ export async function fetchImapRawMessage(account, { folder, uid }, options = {}
 }
 
 /** 更新已读/星标标志位，并返回当前状态。 */
-export async function updateImapFlags(account, { folder, uid, seen, flagged }, options = {}) {
+export async function updateImapFlags(account, { validity, folder, uid, seen, flagged }, options = {}) {
   return withImapClient(
     account,
     async (client) => {
       const lock = await client.getMailboxLock(folder);
       try {
+        checkValidity(client, validity);
         const add = [];
         const remove = [];
         if (typeof seen === 'boolean') (seen ? add : remove).push('\\Seen');
@@ -1002,12 +1043,13 @@ async function findTrashFolder(client) {
 }
 
 /** 非废件箱移动到废件箱，废件箱或 permanent=true 时永久删除。 */
-export async function deleteImapMessage(account, { folder, uid, permanent = false }, options = {}) {
+export async function deleteImapMessage(account, { validity, folder, uid, permanent = false }, options = {}) {
   return withImapClient(
     account,
     async (client) => {
       const lock = await client.getMailboxLock(folder);
       try {
+        checkValidity(client, validity);
         if (permanent || isTrashFolder(folder)) {
           const deleted = await client.messageDelete(String(uid), { uid: true });
           if (!deleted) throw new MailError(404, '邮件不存在或已被删除。');
@@ -1046,7 +1088,7 @@ export async function markFolderRead(account, { folder } = {}, options = {}) {
 }
 
 /** 将邮件移动到指定文件夹。 */
-export async function moveImapMessage(account, { folder, uid, target }, options = {}) {
+export async function moveImapMessage(account, { validity, folder, uid, target }, options = {}) {
   const destination = String(target || '').trim();
   if (!destination) throw new MailError(400, '请选择目标文件夹。');
   return withImapClient(
@@ -1058,6 +1100,7 @@ export async function moveImapMessage(account, { folder, uid, target }, options 
       }
       const lock = await client.getMailboxLock(folder);
       try {
+        checkValidity(client, validity);
         const moved = await client.messageMove(String(uid), destination, { uid: true });
         if (!moved) throw new MailError(404, '邮件不存在或已被移动。');
         return { moved: true, folder: destination, newUid: moved.uidMap?.get(Number(uid)) ?? null };
@@ -1070,12 +1113,13 @@ export async function moveImapMessage(account, { folder, uid, target }, options 
 }
 
 /** 批量修改多封邮件的已读/星标状态。 */
-export async function updateImapFlagsBatch(account, { folder, uids, seen, flagged }, options = {}) {
+export async function updateImapFlagsBatch(account, { validity, folder, uids, seen, flagged }, options = {}) {
   return withImapClient(
     account,
     async (client) => {
       const lock = await client.getMailboxLock(folder);
       try {
+        checkValidity(client, validity);
         const add = [];
         const remove = [];
         if (typeof seen === 'boolean') (seen ? add : remove).push('\\Seen');
@@ -1095,12 +1139,13 @@ export async function updateImapFlagsBatch(account, { folder, uids, seen, flagge
 }
 
 /** 批量删除多封邮件；非废件箱默认移入废件箱。 */
-export async function deleteImapMessages(account, { folder, uids, permanent = false }, options = {}) {
+export async function deleteImapMessages(account, { validity, folder, uids, permanent = false }, options = {}) {
   return withImapClient(
     account,
     async (client) => {
       const lock = await client.getMailboxLock(folder);
       try {
+        checkValidity(client, validity);
         const sequence = uids.join(',');
         if (permanent || isTrashFolder(folder)) {
           const deleted = await client.messageDelete(sequence, { uid: true });
@@ -1128,7 +1173,7 @@ export async function deleteImapMessages(account, { folder, uids, permanent = fa
 }
 
 /** 批量移动多封邮件到指定文件夹。 */
-export async function moveImapMessages(account, { folder, uids, target }, options = {}) {
+export async function moveImapMessages(account, { validity, folder, uids, target }, options = {}) {
   const destination = String(target || '').trim();
   if (!destination) throw new MailError(400, '请选择目标文件夹。');
   return withImapClient(
@@ -1140,6 +1185,7 @@ export async function moveImapMessages(account, { folder, uids, target }, option
       }
       const lock = await client.getMailboxLock(folder);
       try {
+        checkValidity(client, validity);
         const moved = await client.messageMove(uids.join(','), destination, { uid: true });
         if (!moved) throw new MailError(404, '邮件不存在或已被移动。');
         return {
@@ -1156,13 +1202,22 @@ export async function moveImapMessages(account, { folder, uids, target }, option
   );
 }
 
-/** 根据附件序号重新拉取整封邮件并返回附件内容。 */
-export async function downloadImapAttachment(account, { folder, uid, index }, options = {}) {
+/** 仅下载目标 MIME 段，旧版元数据沿用整封解析。 */
+export async function downloadImapAttachment(account, { validity, folder, uid, index, part }, options = {}) {
   return withImapClient(
     account,
     async (client) => {
       const lock = await client.getMailboxLock(folder, { readOnly: true });
       try {
+        checkValidity(client, validity);
+        if (part) {
+          const meta = await client.fetchOne(String(uid), { bodyStructure: true }, { uid: true });
+          const file = planParts(meta?.bodyStructure)?.files[index];
+          if (!file || file.part !== part) throw new MailError(409, '附件已变化，请重新打开邮件。');
+          const data = await client.downloadMany(String(uid), [part], { uid: true });
+          if (!data[part]?.content) throw new MailError(404, '附件不存在。');
+          return { filename: file.filename, contentType: file.contentType, content: data[part].content };
+        }
         const raw = await client.fetchOne(String(uid), { uid: true, source: true }, { uid: true });
         if (!raw || !raw.source) throw new MailError(404, '邮件不存在或已被删除。');
         const parsed = await simpleParser(raw.source, { keepCidLinks: true, checksumAlgo: false });

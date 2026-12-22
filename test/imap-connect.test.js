@@ -141,3 +141,31 @@ test('并行 TLS 的单路网络重置不影响另一地址，证书错误立即
     }
   }
 });
+
+test('Gmail 首轮两个地址均失败后重新解析，只在成功的第二轮登录一次', async () => {
+  const { create, attempts } = fixture();
+  const { dial, sockets } = simulateTls();
+  let rounds = 0;
+  await connectImap({ ...gmail, retries: 1 }, create, async () => {
+    rounds++;
+    return ipv4;
+  }, options => {
+    const socket = dial(options);
+    queueMicrotask(() => rounds === 1
+      ? socket.emit('error', { code: 'CONNECT_TIMEOUT' }) : socket.emit('secureConnect'));
+    return socket;
+  });
+  assert.equal(rounds, 2);
+  assert.equal(sockets.length, 4);
+  assert.equal(attempts.length, 1);
+});
+
+test('直连建连失败且配置备用线路时才切换到代理', async () => {
+  const { create, attempts } = fixture({ code: 'CONNECT_TIMEOUT' });
+  const proxy = 'http://localhost:7890';
+  await connectImap({ ...gmail, retries: 0, fallbackProxy: proxy }, create, async () => ipv4);
+  assert.equal(attempts.length, 2);
+  assert.ok(!attempts[0].options.proxy);
+  assert.equal(attempts[1].options.proxy, proxy);
+  assert.equal(attempts[1].options.host, gmail.host);
+});

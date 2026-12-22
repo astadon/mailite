@@ -15,7 +15,7 @@ export const defaults = {
   background: true, quiet: false, start: '22:00', end: '08:00', privateNotice: false,
   proxy: 'system', scope: 'gmail', proxyAccounts: [], host: '127.0.0.1', port: 7890,
   ip: 'auto', timeout: 20, retries: 1, concurrency: 2, preload: true,
-  listCache: 5, bodyCache: 1, singleKeys: true, keys: {},
+  listCache: 5, bodyCache: 15, diskCache: 500, prefetch: true, fallbackProxy: false, singleKeys: true, keys: {},
 };
 const choices = {
   folder: ['last','inbox'], refresh: [0,30,60,180,300,600], pageSize: [20,30,50],
@@ -24,7 +24,7 @@ const choices = {
   pane: ['right','bottom','hidden'], seenDelay: [0,3,5,-1], afterDelete: ['next','previous','list'],
   undo: [5,10,15,30], proxy: ['direct','system','http','socks5'], scope: ['gmail','all','selected'],
   ip: ['auto','ipv4','ipv6'], timeout: [10,20,30,60], retries: [0,1,2,3],
-  concurrency: [1,2,3,4,5], listCache: [1,5,15,30], bodyCache: [0,1,5,10],
+  concurrency: [1,2,3,4,5], listCache: [1,5,15,30], bodyCache: [0,1,5,10,15], diskCache: [0,100,250,500,1024],
 };
 const record = v => v && typeof v === 'object' && !Array.isArray(v);
 const id = v => typeof v === 'string' && /^[\w-]{1,100}$/.test(v) && !(v in Object.prototype);

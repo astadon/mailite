@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { defaults } from '../../public/preferences.js';
 
 let cached;
+export function resetSystemProxy() { cached = undefined; }
 function systemProxy() {
   if (cached && cached.until > Date.now()) return cached.value;
   let value = process.env.ALL_PROXY || process.env.HTTPS_PROXY || process.env.HTTP_PROXY || '';
@@ -38,5 +39,9 @@ export function networkFor(account, settings = {}, resolveSystem = systemProxy) 
       if (!proxy) throw Error('未检测到系统静态代理，请设置代理或选择直连。');
     } else proxy = p.proxy + '://' + p.host + ':' + p.port;
   }
-  return { proxy, ip: p.ip, retries: p.retries, timeoutMs: settings.timeout ? settings.timeout * 1000 : undefined };
+  let fallbackProxy;
+  if (applies && p.proxy === 'direct' && p.fallbackProxy) {
+    try { fallbackProxy = resolveSystem(); } catch { /* 未配置备用代理时继续使用直连 */ }
+  }
+  return { proxy, fallbackProxy, concurrency: p.concurrency, ip: p.ip, retries: p.retries, timeoutMs: settings.timeout ? settings.timeout * 1000 : undefined };
 }

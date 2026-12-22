@@ -1,4 +1,5 @@
 import socks from 'socks';
+import { scheduleConnection } from './scheduler.js';
 import nodemailer from 'nodemailer';
 
 import { sanitizeAttachmentFilename } from '../security.js';
@@ -164,5 +165,6 @@ export async function sendPlainMail(account, { to, cc, bcc, subject, text, attac
     }
   };
 
-  return connectWithFallback(transportOptions, sendOnce);
+  return scheduleConnection(() => connectWithFallback(transportOptions, sendOnce),
+    { priority: 0, concurrency: account.network?.concurrency });
 }

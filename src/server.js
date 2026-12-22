@@ -1,3 +1,6 @@
+import { resetConnections } from './mail/imap.js';
+import { resetSystemProxy } from './mail/network.js';
+import { openMailCache } from './mail/cache.js';
 import { createInboxHub } from './mail/inbox-watch.js';
 import { validateSettings } from '../public/preferences.js';
 import fs from 'node:fs/promises';
@@ -60,6 +63,13 @@ export async function createServer({
   const configStore = new ConfigStore({ dataDir });
   const service = mailService || createMailService({ configStore });
   const server = http.createServer();
+  const cache = openMailCache(configStore);
+  function cached(task) {
+    if (!cache) return;
+    try { return task(cache); } catch {
+      console.warn('[mailite] 本地缓存操作失败，将从邮箱同步。');
+    }
+  }
   const hub = createInboxHub(configStore, service);
   let actualPort = port;
 
@@ -100,7 +110,7 @@ export async function createServer({
 
     if (pathname === '/api/accounts') {
       if (method === 'GET') {
-        return sendJson(res, 200, { accounts: configStore.listAccounts(), realtime: Boolean(service.watchInbox) });
+        return sendJson(res, 200, { accounts: configStore.listAccounts(), realtime: Boolean(service.watchInbox), localCache: Boolean(cache), prefetch: Boolean(service.supportsPrefetch) });
       }
       if (method === 'POST') {
         assertCsrf(req);
@@ -139,6 +149,7 @@ export async function createServer({
       if (method !== 'GET') throw new HttpError(405, '不支持的请求方法。');
       const id = decodeId(foldersMatch[1]);
       requireAccount(id);
+      const cacheVersion = cache?.version(id);
       const controller = new AbortController();
       const cancel = () => controller.abort();
       req.once('aborted', cancel);
@@ -148,6 +159,9 @@ export async function createServer({
           inboxOnly: requestUrl.searchParams.get('inboxOnly') === '1',
           signal: controller.signal,
         }));
+        if (!controller.signal.aborted && cacheVersion === cache?.version(id) && requestUrl.searchParams.get('inboxOnly') !== '1') {
+          cached(db => db.folders(id, folders));
+        }
         if (!controller.signal.aborted) return sendJson(res, 200, { folders });
       } catch (error) {
         if (!controller.signal.aborted) throw error;
@@ -180,6 +194,7 @@ export async function createServer({
         known: params.get('known')?.split(','),
         previews: params.get('previews')?.split(','),
       } : null;
+      const cacheVersion = cache?.version(id);
       const controller = new AbortController();
       const cancel = () => controller.abort();
       // Bun 在客户端断开时触发请求的 aborted，Node 还会关闭响应。
@@ -190,8 +205,12 @@ export async function createServer({
           service.listMessages(id, {
             folder, page, pageSize, search, unreadOnly, flaggedOnly,
             ...(params.get('oldest') === '1' ? { oldest: true } : {}), ...searchFilters(params), ...(sync ? { sync } : {}), ...paging,
-          }, { signal: controller.signal }),
+          }, { signal: controller.signal, background: params.get('background') === '1' }),
         );
+        if (!controller.signal.aborted && cacheVersion === cache?.version(id) && !search && !unreadOnly && !flaggedOnly &&
+            !searchFilters(params).filters && params.get('oldest') !== '1' && (page === 1 || boundary.beforeUid)) {
+          cached(db => db.saveList(id, folder, result.previews ? { ...result, validity: sync?.validity } : result, boundary.beforeUid));
+        }
         if (!controller.signal.aborted) return sendJson(res, 200, result);
       } catch (error) {
         if (!controller.signal.aborted) throw error;
@@ -211,12 +230,14 @@ export async function createServer({
       const body = await readJsonObject(req);
       const result = await callService(() =>
         service.setMessageFlagsBatch(id, {
+          ...(body.validity ? { validity: String(body.validity) } : {}),
           folder: typeof body.folder === 'string' ? body.folder : 'INBOX',
           uids: body.uids,
           seen: optionalBoolean(body.seen, 'seen'),
           flagged: optionalBoolean(body.flagged, 'flagged'),
         }),
       );
+      cached(db => db.change(id, body.folder || 'INBOX', body.uids, body));
       return sendJson(res, 200, result);
     }
 
@@ -229,11 +250,13 @@ export async function createServer({
       const body = await readJsonObject(req);
       const result = await callService(() =>
         service.deleteMessages(id, {
+          ...(body.validity ? { validity: String(body.validity) } : {}),
           folder: typeof body.folder === 'string' ? body.folder : 'INBOX',
           uids: body.uids,
           permanent: optionalBoolean(body.permanent, 'permanent') === true,
         }),
       );
+      cached(db => db.change(id, body.folder || 'INBOX', body.uids));
       return sendJson(res, 200, result);
     }
 
@@ -249,11 +272,13 @@ export async function createServer({
       }
       const result = await callService(() =>
         service.moveMessages(id, {
+          ...(body.validity ? { validity: String(body.validity) } : {}),
           folder: typeof body.folder === 'string' ? body.folder : 'INBOX',
           uids: body.uids,
           target: body.target.trim(),
         }),
       );
+      cached(db => db.change(id, body.folder || 'INBOX', body.uids));
       return sendJson(res, 200, result);
     }
 
@@ -268,12 +293,14 @@ export async function createServer({
       const body = await readJsonObject(req);
       const result = await callService(() =>
         service.setMessageFlags(id, {
+          ...(body.validity ? { validity: String(body.validity) } : {}),
           folder: typeof body.folder === 'string' ? body.folder : 'INBOX',
           uid,
           seen: optionalBoolean(body.seen, 'seen'),
           flagged: optionalBoolean(body.flagged, 'flagged'),
         }),
       );
+      cached(db => db.change(id, body.folder || 'INBOX', [uid], body));
       return sendJson(res, 200, result);
     }
 
@@ -288,11 +315,13 @@ export async function createServer({
       const body = await readJsonObject(req);
       const result = await callService(() =>
         service.deleteMessage(id, {
+          ...(body.validity ? { validity: String(body.validity) } : {}),
           folder: typeof body.folder === 'string' ? body.folder : 'INBOX',
           uid,
           permanent: optionalBoolean(body.permanent, 'permanent') === true,
         }),
       );
+      cached(db => db.change(id, body.folder || 'INBOX', [uid]));
       return sendJson(res, 200, result);
     }
 
@@ -309,6 +338,7 @@ export async function createServer({
       const result = await callService(() =>
         service.markFolderRead(id, { folder: body.folder.trim() }),
       );
+      cached(db => db.change(id, body.folder || 'INBOX', null, { seen: true }));
       return sendJson(res, 200, result);
     }
 
@@ -326,11 +356,13 @@ export async function createServer({
       }
       const result = await callService(() =>
         service.moveMessage(id, {
+          ...(body.validity ? { validity: String(body.validity) } : {}),
           folder: typeof body.folder === 'string' ? body.folder : 'INBOX',
           uid,
           target: body.target.trim(),
         }),
       );
+      cached(db => db.change(id, body.folder || 'INBOX', [uid]));
       return sendJson(res, 200, result);
     }
 
@@ -344,7 +376,9 @@ export async function createServer({
       const index = parseIntegerParam(attachmentMatch[3], NaN, '附件序号');
       if (!(index >= 0)) throw new HttpError(400, '附件序号不合法。');
       const folder = requestUrl.searchParams.get('folder') || 'INBOX';
-      const attachment = await callService(() => service.downloadAttachment(id, { folder, uid, index }));
+      const part = requestUrl.searchParams.get('part');
+      const validity = requestUrl.searchParams.get('validity');
+      const attachment = await callService(() => service.downloadAttachment(id, { folder, uid, ...(validity ? { validity } : {}), index, ...(part ? { part } : {}) }));
       return sendAttachment(res, attachment, index);
     }
 
@@ -356,7 +390,8 @@ export async function createServer({
       const uid = parseIntegerParam(rawMessageMatch[2], NaN, '邮件 UID');
       if (!(uid > 0)) throw new HttpError(400, '邮件 UID 不合法。');
       const folder = requestUrl.searchParams.get('folder') || 'INBOX';
-      const result = await callService(() => service.getRawMessage(id, { folder, uid }));
+      const validity = requestUrl.searchParams.get('validity');
+      const result = await callService(() => service.getRawMessage(id, { folder, uid, ...(validity ? { validity } : {}) }));
       const source = Buffer.isBuffer(result?.source) ? result.source : Buffer.from(result?.source || '');
       if (source.length === 0) throw new HttpError(404, '邮件不存在或已被删除。');
       const subjectName = String(result?.subject || '')
@@ -384,14 +419,25 @@ export async function createServer({
       const allowRemoteImages = ['1', 'true', 'yes'].includes(
         String(requestUrl.searchParams.get('allowRemoteImages') || '').toLowerCase(),
       );
+      const cacheVersion = cache?.version(id);
       const controller = new AbortController();
       const cancel = () => controller.abort();
       req.once('aborted', cancel);
       res.once('close', cancel);
       try {
+        const validity = requestUrl.searchParams.get('validity') || '';
+        const prefetch = requestUrl.searchParams.get('prefetch') === '1';
         const message = await callService(() => service.getMessage(id, {
-          folder, uid, allowRemoteImages, ...(requestUrl.searchParams.get('peek') === '1' ? { peek: true } : {}),
+          folder, uid, allowRemoteImages, ...(validity ? { validity } : {}),
+          ...(requestUrl.searchParams.get('compact') === '1' ? { compact: true } : {}),
+          ...(prefetch ? { prefetch } : {}), ...(prefetch || requestUrl.searchParams.get('peek') === '1' ? { peek: true } : {}),
         }, { signal: controller.signal }));
+        if (!controller.signal.aborted && cacheVersion === cache?.version(id) && validity && message?.uid === uid) {
+          cached(db => {
+            if (configStore.getPreferences().settings?.bodyCache !== 0) db.body(id, folder, validity, uid, allowRemoteImages, message);
+            if (!prefetch && message.seen && requestUrl.searchParams.get('peek') !== '1') db.change(id, folder, [uid], { seen: true });
+          });
+        }
         if (!controller.signal.aborted) return sendJson(res, 200, message);
       } catch (error) {
         if (!controller.signal.aborted) throw error;
@@ -428,6 +474,7 @@ export async function createServer({
 
       if (method === 'DELETE') {
         assertCsrf(req);
+        cached(db => db.clear(id));
         if (!configStore.deleteAccount(id)) throw new HttpError(404, '账户不存在。');
         hub.sync();
         return sendJson(res, 200, { ok: true });
@@ -458,6 +505,7 @@ export async function createServer({
         }
 
         const account = configStore.updateAccount(id, update);
+        if (update.imap || update.secret) cached(db => db.clear(id));
         hub.sync(id);
         if (!account) throw new HttpError(404, '账户不存在。');
         return sendJson(res, 200, { account });
@@ -482,6 +530,31 @@ export async function createServer({
     if (pathname === '/api/inbox-events' && method === 'GET' && service.watchInbox) {
       assertCsrf(req);
       return hub.subscribe(req, res);
+    }
+    if (pathname === '/api/network/reset' && method === 'POST') {
+      assertCsrf(req);
+      resetSystemProxy();
+      resetConnections();
+      hub.sync(true);
+      return sendJson(res, 200, { ok: true });
+    }
+    if (pathname === '/api/cache') {
+      assertCsrf(req);
+      const params = requestUrl.searchParams;
+      const id = params.get('id');
+      if (id) requireAccount(id);
+      if (method === 'DELETE') {
+        cache?.clear(id);
+        return sendJson(res, 200, { ok: true });
+      }
+      if (method !== 'GET') throw new HttpError(405, '不支持的请求方法。');
+      if (!id) return sendJson(res, 200, { bytes: cached(db => db.bytes()) || 0 });
+      const folder = params.get('folder') || 'INBOX';
+      if (params.has('uid')) {
+        const message = cached(db => db.body(id, folder, params.get('validity'), Number(params.get('uid')), params.get('remote') === '1'));
+        return sendJson(res, 200, { message });
+      }
+      return sendJson(res, 200, cached(db => db.snapshot(id, folder)) || {});
     }
     if (pathname === '/api/settings/info' && method === 'GET') {
       assertCsrf(req);
@@ -512,8 +585,17 @@ export async function createServer({
           notifications: body.notifications,
           accountOrder: body.accountOrder,
         });
-        if (body.settings) hub.sync(['proxy','host','port','scope','proxyAccounts','ip','timeout','retries']
-          .some(key => key in body.settings));
+        if (body.settings?.diskCache != null) cached(db => db.resize(body.settings.diskCache));
+        if (body.settings?.bodyCache === 0) cached(db => db.clearBodies());
+        if (body.settings) {
+          const reconnect = ['proxy','host','port','scope','proxyAccounts','ip','timeout','retries','fallbackProxy','concurrency']
+            .some(key => key in body.settings);
+          if (reconnect) {
+            resetConnections();
+            resetSystemProxy();
+          }
+          hub.sync(reconnect);
+        }
         return sendJson(res, 200, { preferences });
       }
       throw new HttpError(405, '不支持的请求方法。');
@@ -564,7 +646,7 @@ export async function createServer({
     port: actualPort,
     url: `http://127.0.0.1:${actualPort}`,
     csrfToken,
-    close: () => { hub.close(); return closeServer(server); },
+    close: () => { hub.close(); return closeServer(server).finally(() => cache?.close()); },
   };
 }
 

@@ -23,46 +23,52 @@ export async function mapLimited(items, limit, task) {
   return results;
 }
 
-// 仅保留当前文件夹的短期正文。未读邮件必须访问 IMAP 以设置已读。
-export function createReaderCache(fetchMessage, { ttl = 60000, capacity = 12 } = {}) {
+// 以邮箱代次隔离 UID，保留跨文件夹的正文。
+export function createReaderCache(fetchMessage, { ttl = 900000, capacity = 50 } = {}) {
   const entries = new Map();
   let generation = 0;
+  const revisions = new Map();
   const fetchOnce = singleFlight((key, id, options) => fetchMessage(id, options));
-  const keyFor = (id, { folder, uid, allowRemoteImages }) =>
-    JSON.stringify([generation, id, folder, uid, allowRemoteImages]);
+  const keyFor = (id, { folder, validity, uid, allowRemoteImages }) =>
+    JSON.stringify([generation, id, revisions.get(id), folder, validity, uid, allowRemoteImages]);
 
   function getCached(id, options, row) {
-    if (!row?.seen) return null;
+    if (options.force || !row || (!row.seen && !options.validity)) return null;
     const key = keyFor(id, options);
     const cached = entries.get(key);
     if (!cached || cached.expires <= Date.now()) return null;
     entries.delete(key);
     entries.set(key, cached);
-    return { ...cached.message, flagged: Boolean(row.flagged) };
+    return { ...cached.message, fromCache: true, seen: Boolean(row.seen), flagged: Boolean(row.flagged) };
   }
 
   return {
     bytes: () => new Blob([JSON.stringify([...entries.values()])]).size - 2,
     getCached,
-    clear() {
+    clear(id) {
+      if (id) {
+        revisions.set(id, (revisions.get(id) || 0) + 1);
+        for (const key of entries.keys()) if (JSON.parse(key)[1] === id) entries.delete(key);
+        return;
+      }
+      revisions.clear();
       generation++;
       entries.clear();
     },
     async read(id, options, row) {
       const cached = getCached(id, options, row);
       if (cached) return cached;
-      const version = generation;
       const key = keyFor(id, options);
       entries.delete(key);
       // A → B → A 时，不能让最后一次点击复用已取消的第一次请求。
       const message = options.signal ? await fetchMessage(id, options) : await fetchOnce(key, id, options);
       options.signal?.throwIfAborted();
-      if (ttl && generation === version && message.seen &&
+      if (ttl && key === keyFor(id, options) && (message.seen || options.validity) &&
           (message.html?.length || 0) + (message.text?.length || 0) <= 512 * 1024) {
         entries.set(key, { message: { ...message }, expires: Date.now() + ttl });
         if (entries.size > capacity) entries.delete(entries.keys().next().value);
       }
-      return { ...message };
+      return message.fromCache ? { ...message, seen: !!row?.seen, flagged: !!row?.flagged } : { ...message };
     },
   };
 }

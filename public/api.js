@@ -105,6 +105,9 @@ export async function request(path, { method = 'GET', body, signal, retry = true
 
 export const api = {
   /** 全局偏好设置（新邮件系统通知开关等） */
+  resetNetwork: () => request('/api/network/reset', { method: 'POST' }),
+  localMail: (params, signal) => request('/api/cache?' + new URLSearchParams(params), { protectedRead: true, signal }),
+  clearLocalMail: id => request('/api/cache' + (id ? '?id=' + encodeURIComponent(id) : ''), { method: 'DELETE' }),
   settingsInfo: () => request('/api/settings/info', { protectedRead: true }),
   getPreferences: () => request('/api/preferences'),
 
@@ -135,11 +138,12 @@ export const api = {
     request(`/api/accounts/${encodeURIComponent(id)}/folders${inboxOnly ? '?inboxOnly=1' : ''}`, { signal }),
 
   /** 邮件列表（unreadOnly 只看未读，flaggedOnly 只看星标） */
-  listMessages: (id, { folder, page, pageSize, search, signal, oldest, filters, sync, headerPage, cursor, unreadOnly = false, flaggedOnly = false }) => {
+  listMessages: (id, { folder, page, pageSize, search, signal, background, oldest, filters, sync, headerPage, cursor, unreadOnly = false, flaggedOnly = false }) => {
     const query = new URLSearchParams();
     query.set('folder', folder);
     query.set('page', String(page));
     query.set('pageSize', String(pageSize));
+    if (background) query.set('background', '1');
     if (oldest) query.set('oldest','1');
     if (headerPage) query.set('headersOnly', '1');
     const boundary = headerPage || cursor;
@@ -163,9 +167,12 @@ export const api = {
   },
 
   /** 邮件详情（allowRemoteImages 为真时放行远程图片） */
-  getMessage: (id, { folder, uid, peek, signal, allowRemoteImages = false }) => {
+  getMessage: (id, { folder, uid, peek, signal, allowRemoteImages = false, validity, prefetch, compact }) => {
     const query = new URLSearchParams();
     query.set('folder', folder);
+    if (validity) query.set('validity', validity);
+    if (prefetch) query.set('prefetch', '1');
+    if (compact) query.set('compact', '1');
     if (peek) query.set('peek', '1');
     if (allowRemoteImages) query.set('allowRemoteImages', '1');
     return request(
@@ -175,8 +182,8 @@ export const api = {
   },
 
   /** 修改已读 / 星标状态 */
-  setFlags: (id, { folder, uid, seen, flagged }) => {
-    const body = { folder, uid };
+  setFlags: (id, { validity, folder, uid, seen, flagged }) => {
+    const body = { validity, folder, uid };
     if (typeof seen === 'boolean') body.seen = seen;
     if (typeof flagged === 'boolean') body.flagged = flagged;
     return request(`/api/accounts/${encodeURIComponent(id)}/messages/${encodeURIComponent(uid)}/flags`, {
@@ -186,15 +193,15 @@ export const api = {
   },
 
   /** 删除邮件（permanent 为真时永久删除） */
-  deleteMessage: (id, { folder, uid, permanent = false }) =>
+  deleteMessage: (id, { validity, folder, uid, permanent = false }) =>
     request(`/api/accounts/${encodeURIComponent(id)}/messages/${encodeURIComponent(uid)}/delete`, {
       method: 'POST',
-      body: { folder, uid, permanent },
+      body: { validity, folder, uid, permanent },
     }),
 
   /** 批量修改已读 / 星标状态 */
-  batchSetFlags: (id, { folder, uids, seen, flagged }) => {
-    const body = { folder, uids };
+  batchSetFlags: (id, { validity, folder, uids, seen, flagged }) => {
+    const body = { validity, folder, uids };
     if (typeof seen === 'boolean') body.seen = seen;
     if (typeof flagged === 'boolean') body.flagged = flagged;
     return request(`/api/accounts/${encodeURIComponent(id)}/messages/batch/flags`, {
@@ -204,17 +211,17 @@ export const api = {
   },
 
   /** 批量删除邮件（permanent 为真时永久删除） */
-  batchDeleteMessages: (id, { folder, uids, permanent = false }) =>
+  batchDeleteMessages: (id, { validity, folder, uids, permanent = false }) =>
     request(`/api/accounts/${encodeURIComponent(id)}/messages/batch/delete`, {
       method: 'POST',
-      body: { folder, uids, permanent },
+      body: { validity, folder, uids, permanent },
     }),
 
   /** 批量移动邮件到指定文件夹 */
-  batchMoveMessages: (id, { folder, uids, target }) =>
+  batchMoveMessages: (id, { validity, folder, uids, target }) =>
     request(`/api/accounts/${encodeURIComponent(id)}/messages/batch/move`, {
       method: 'POST',
-      body: { folder, uids, target },
+      body: { validity, folder, uids, target },
     }),
 
   /** 将文件夹内全部邮件标记为已读 */
@@ -225,10 +232,10 @@ export const api = {
     }),
 
   /** 移动邮件到指定文件夹 */
-  moveMessage: (id, { folder, uid, target }) =>
+  moveMessage: (id, { validity, folder, uid, target }) =>
     request(`/api/accounts/${encodeURIComponent(id)}/messages/${encodeURIComponent(uid)}/move`, {
       method: 'POST',
-      body: { folder, uid, target },
+      body: { validity, folder, uid, target },
     }),
 
   /** 发送邮件 */
@@ -243,23 +250,26 @@ export const api = {
 };
 
 /** 附件下载地址（GET，无需 CSRF）。 */
-export function attachmentUrl(accountId, { folder, uid, index }) {
+export function attachmentUrl(accountId, { validity, folder, uid, index, part }) {
   const query = new URLSearchParams();
   query.set('folder', folder);
+  if (validity) query.set('validity', validity);
+  if (part) query.set('part', part);
   return `/api/accounts/${encodeURIComponent(accountId)}/messages/${encodeURIComponent(uid)}/attachments/${encodeURIComponent(
     index,
   )}?${query.toString()}`;
 }
 
 /** 邮件原文（.eml）下载地址（GET，无需 CSRF）。 */
-export function rawMessageUrl(accountId, { folder, uid }) {
+export function rawMessageUrl(accountId, { validity, folder, uid }) {
   const query = new URLSearchParams();
   query.set('folder', folder);
+  if (validity) query.set('validity', validity);
   return `/api/accounts/${encodeURIComponent(accountId)}/messages/${encodeURIComponent(uid)}/raw?${query.toString()}`;
 }
 
 // 令牌只放在请求头，不进入 URL 和访问日志。
-export async function watchInboxes(signal, receive) {
+export async function watchInboxes(signal, receive, disconnected) {
   let retry = 1000;
   while (!signal.aborted) {
     let reader;
@@ -282,6 +292,7 @@ export async function watchInboxes(signal, receive) {
     } catch {
       // 服务重启或网络中断时仍由定时刷新兜底。
     } finally {
+      if (!signal.aborted) disconnected?.();
       await reader?.cancel().catch(() => {});
     }
     if (signal.aborted) return;

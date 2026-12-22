@@ -102,3 +102,30 @@ test('快速切信接管在途握手，旧请求不会读取正文', async t => 
   assert.equal(store.mock.callCount(), 1);
   assert.equal(store.mock.calls[0].arguments[0], '2');
 });
+
+test('预取只读取正文和引用图片，普通附件点击后单独下载，旧代次禁止写入', async t => {
+  const { account, store } = setup(t, 'parts');
+  const { downloadImapAttachment, updateImapFlags } = await import('../src/mail/imap.js');
+  const proto = ImapFlow.prototype;
+  const calls = [];
+  proto.fetchOne.mock.mockImplementation(async () => ({
+    uid: 7, flags: new Set(), size: 12000000, bodyStructure: { type: 'multipart/mixed', childNodes: [
+      { type: 'text/html', part: '1', size: 50 },
+      { type: 'image/png', id: '<logo>', part: '2', size: 20 },
+      { type: 'application/pdf', part: '3', size: 11000000, dispositionParameters: { filename: 'example.pdf' } },
+    ] },
+  }));
+  t.mock.method(proto, 'downloadMany', async (uid, parts) => {
+    calls.push(parts);
+    return { [parts[0]]: { content: Buffer.from(parts[0] === '1' ? '<p>正文</p><img src="cid:logo">' : 'data') } };
+  });
+  const request = { uid: 7, folder: 'INBOX', validity: '1' };
+  const message = await fetchImapMessage(account, { ...request, prefetch: true });
+  assert.match(message.html, /data:image\/png/);
+  assert.deepEqual(calls, [['1'], ['2']]);
+  const file = await downloadImapAttachment(account, { ...request, index: 1, part: '3' });
+  assert.equal(file.filename, 'example.pdf');
+  assert.deepEqual(calls[2], ['3']);
+  await assert.rejects(updateImapFlags(account, { ...request, validity: '2', seen: true }), /重建/);
+  assert.equal(store.mock.callCount(), 0);
+});

@@ -39,7 +39,7 @@ export function createMailboxCache(api, now = Date.now, ttl = 300_000) {
     const previous = read(id, folder, pageSize);
     const known = new Map(previous?.messages.map(row => [row.uid, row]));
     const sync = { validity: previous?.validity, known: [...known.keys()] };
-    const data = await api.listMessages(id, { folder, page: 1, pageSize, sync, ...(signal ? { signal } : {}) });
+    const data = await api.listMessages(id, { folder, page: 1, pageSize, sync, ...(signal ? { signal, background: true } : {}) });
     signal?.throwIfAborted();
     data.messages = data.messages.map(row => {
       if (!row.unchanged) return row;

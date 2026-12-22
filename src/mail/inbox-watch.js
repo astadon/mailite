@@ -5,6 +5,12 @@ export function createInboxHub(store, service) {
   const streams = new Map();
   const watches = new Map();
 
+  const connected = new Map();
+  function broadcast(event) {
+    const line = JSON.stringify(event) + '\n';
+    for (const res of streams.keys()) res.write(line);
+  }
+
   async function run(id, signal) {
     let wait = 3000;
     while (!signal.aborted) {
@@ -12,14 +18,16 @@ export function createInboxHub(store, service) {
       try {
         const supported = await service.watchInbox(id, signal, (count, ready) => {
           if (signal.aborted) return;
-          const line = JSON.stringify({ id, count, ready }) + '\n';
-          for (const res of streams.keys()) res.write(line);
+          connected.set(id, count);
+          broadcast({ id, count, ready });
         });
         if (supported === false) return;
       } catch (error) {
         if (error?.authenticationFailed || signal.aborted) return;
       }
+      if (signal.aborted) return;
       if (Date.now() - started > 60000) wait = 3000;
+      if (connected.delete(id)) broadcast({ id, disconnected: true });
       await delay(wait, undefined, { signal }).catch(() => {});
       wait = Math.min(wait * 2, 120000);
     }
@@ -31,6 +39,7 @@ export function createInboxHub(store, service) {
       ? store.listAccounts().filter(a => settings.profiles?.[a.id]?.sync !== false).map(a => a.id) : []);
     for (const [id, controller] of watches) {
       if (!enabled.has(id) || restart === id || restart === true) {
+        if (connected.delete(id)) broadcast({ id, disconnected: true });
         controller.abort();
         watches.delete(id);
       }
@@ -57,6 +66,7 @@ export function createInboxHub(store, service) {
     req.once('aborted', unsubscribe);
     res.once('close', unsubscribe);
     res.write('\n');
+    for (const [id,count] of connected) res.write(JSON.stringify({ id, count, ready: true }) + '\n');
     sync();
   }
 
