@@ -137,3 +137,12 @@ test('网易 163 使用固定 TLS 服务器并检查邮箱后缀', () => {
   assert.deepEqual(result.account.smtp, { host: 'smtp.163.com', port: 465, secure: true });
   assert.equal(normalizeAccountInput({ ...input, email: 'demo@example.com' }).ok, false);
 });
+
+test('网易 126 使用固定 TLS 服务器并检查邮箱后缀', () => {
+  const input = { provider: '126', email: 'demo' + '@126.com', secret: 'test-only' };
+  const result = normalizeAccountInput({ ...input, imap: { host: 'other.example.com' } });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.account.imap, { host: 'imap.126.com', port: 993, secure: true });
+  assert.deepEqual(result.account.smtp, { host: 'smtp.126.com', port: 465, secure: true });
+  assert.equal(normalizeAccountInput({ ...input, email: 'demo@example.com' }).ok, false);
+});

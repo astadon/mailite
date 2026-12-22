@@ -23,7 +23,8 @@ export function createImapClient({ host, port, secure, user, pass, timeoutMs = 1
     port,
     secure: Boolean(secure),
     auth: { user, pass },
-    ...((servername || host) === 'imap.163.com' ? { clientInfo: { name: 'Mailite', vendor: 'Mailite' } } : {}),
+    ...(['imap.163.com', 'imap.126.com'].includes(servername || host)
+      ? { clientInfo: { name: 'Mailite', vendor: 'Mailite' } } : {}),
     logger: false,
     connectionTimeout,
     greetingTimeout: timeoutMs,

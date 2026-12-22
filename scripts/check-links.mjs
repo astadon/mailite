@@ -46,6 +46,11 @@ try {
   assert.equal(await page.locator('.modal select').inputValue(), '163');
   const dialog = page.locator('.account-modal');
   const provider = dialog.getByLabel('服务商', { exact: true });
+  await provider.selectOption('126');
+  assert.equal(await page.locator('.modal input[type=email]').getAttribute('placeholder'), '你的邮箱名@126.com');
+  await page.locator('.modal input[type=email]').fill('demo' + '@126.com');
+  assert.equal(await page.locator('.modal .provider-links a').getAttribute('href'), 'https://mail.126.com/');
+  await provider.selectOption('163');
   for (const colorScheme of ['light', 'dark']) {
     await page.emulateMedia({ colorScheme });
     await provider.selectOption('qq');

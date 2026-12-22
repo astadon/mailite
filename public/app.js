@@ -57,6 +57,15 @@ const PROVIDERS = {
     secretPlaceholder: '网易邮箱授权码（非登录密码）',
     hint: '登录网易 163 邮箱网页版，在「设置 → POP3/SMTP/IMAP」中开启 IMAP/SMTP 服务，生成客户端授权码。',
   },
+  '126': {
+    label: '网易 126 邮箱',
+    badge: '126',
+    imap: { host: 'imap.126.com', port: 993, secure: true },
+    smtp: { host: 'smtp.126.com', port: 465, secure: true },
+    secretLabel: '客户端授权码',
+    secretPlaceholder: '网易邮箱授权码（非登录密码）',
+    hint: '登录网易 126 邮箱网页版，在「设置 → POP3/SMTP/IMAP」中开启 IMAP/SMTP 服务，生成客户端授权码。',
+  },
   gmail: {
     label: 'Gmail',
     badge: 'G',
@@ -84,11 +93,12 @@ const GMAIL_LINKS = {
 };
 
 // 账户分组顺序：同类型邮箱始终挨在一起。
-const ACCOUNT_PROVIDER_ORDER = ['gmail', 'qq', '163', 'custom'];
+const ACCOUNT_PROVIDER_ORDER = ['gmail', 'qq', '163', '126', 'custom'];
 const ACCOUNT_GROUP_LABELS = {
   gmail: 'Gmail',
   qq: 'QQ 邮箱',
   '163': '网易 163 邮箱',
+  '126': '网易 126 邮箱',
   custom: '自定义邮箱',
 };
 
@@ -1918,7 +1928,7 @@ async function persistAccountOrder(ids) {
 function createProviderBadge({ provider, id }) {
   const key = PROVIDERS[provider] ? provider : 'custom';
   const badge = document.createElement('span');
-  badge.className = `provider-badge ${key === '163' ? 'netease' : key}`;
+  badge.className = `provider-badge ${['163', '126'].includes(key) ? 'netease' : key}`;
   const profile = prefs.profiles[id];
   badge.textContent = profile?.avatar || PROVIDERS[key].badge;
   if (profile?.color) { badge.style.background = profile.color; badge.style.color = '#fff'; }
@@ -4821,6 +4831,7 @@ function openAccountModal(presetProvider = '', account = null) {
     ['qq', 'QQ 邮箱'],
     ['gmail', 'Gmail'],
     ['163', '网易 163 邮箱'],
+    ['126', '网易 126 邮箱'],
     ['custom', '自定义 IMAP / SMTP'],
   ]) {
     const option = document.createElement('option');
@@ -4855,6 +4866,9 @@ function openAccountModal(presetProvider = '', account = null) {
       guideActions.hidden = false;
     } else if (provider === '163') {
       guideActions.append(createExternalLink('打开网易 163 邮箱', 'https://mail.163.com/', 'link-btn'));
+      guideActions.hidden = false;
+    } else if (provider === '126') {
+      guideActions.append(createExternalLink('打开网易 126 邮箱', 'https://mail.126.com/', 'link-btn'));
       guideActions.hidden = false;
     } else if (provider === 'qq') {
       guideActions.append(
@@ -4925,7 +4939,8 @@ function openAccountModal(presetProvider = '', account = null) {
   let lastProvider = null;
   const applyProvider = (provider, serverValues = null) => {
     const preset = PROVIDERS[provider] || PROVIDERS.custom;
-    emailInput.placeholder = provider === '163' ? '你的邮箱名@163.com' : 'you@example.com';
+    emailInput.placeholder = provider === '163' ? '你的邮箱名@163.com' :
+      provider === '126' ? '你的邮箱名@126.com' : 'you@example.com';
     providerHint.textContent = preset.hint;
     renderGuideActions(provider);
     secretInput.placeholder = preset.secretPlaceholder;
@@ -5085,6 +5100,11 @@ function openAccountModal(presetProvider = '', account = null) {
     }
     if (provider === '163' && !/@163\.com$/i.test(email)) {
       setError('请填写以 @163.com 结尾的完整邮箱地址。');
+      emailInput.focus();
+      return;
+    }
+    if (provider === '126' && !/@126\.com$/i.test(email)) {
+      setError('请填写以 @126.com 结尾的完整邮箱地址。');
       emailInput.focus();
       return;
     }
