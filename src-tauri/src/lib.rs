@@ -1,4 +1,5 @@
 mod config;
+mod updates;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -18,7 +19,6 @@ struct AppState {
 
 /// 桌面端启动的本地 Node 服务进程，退出应用时一并结束。
 struct ServerState {
-    #[cfg(target_os = "macos")]
     port: u16,
     child: Mutex<Option<Child>>,
 }
@@ -229,9 +229,27 @@ pub fn run() {
         .manage(AppState {
             store: Mutex::new(store),
         })
-        .invoke_handler(tauri::generate_handler![list_accounts, set_unread_badge])
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updates::Updates::default())
+        .invoke_handler(tauri::generate_handler![
+            list_accounts,
+            set_unread_badge,
+            updates::check_update,
+            updates::download_update,
+            updates::cancel_update,
+            updates::install_update
+        ])
         .setup(|app| {
             let port = pick_port();
+            // The WebView runs on a random loopback port. Grant only this origin our commands.
+            let capability = serde_json::json!({
+                "identifier": "mailite-loopback",
+                "windows": ["main"],
+                "local": false,
+                "remote": { "urls": [format!("http://127.0.0.1:{port}/")] },
+                "permissions": ["mailite-desktop"]
+            }).to_string();
+            app.add_capability(capability.as_str())?;
             let child = spawn_server(app.handle(), port)
                 .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
 
@@ -243,7 +261,6 @@ pub fn run() {
             }
 
             app.manage(ServerState {
-                #[cfg(target_os = "macos")]
                 port,
                 child: Mutex::new(Some(child)),
             });

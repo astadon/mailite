@@ -49,7 +49,20 @@ export async function initSession() {
   }
 }
 
-export async function request(path, { method = 'GET', body, signal, retry = true, protectedRead = false } = {}) {
+const writes = new Set();
+export async function finishWrites() {
+  while (writes.size) await Promise.allSettled([...writes]);
+}
+
+export async function request(path, options = {}) {
+  const pending = performRequest(path, options);
+  if (!options.method || ['GET','HEAD'].includes(options.method)) return pending;
+  writes.add(pending);
+  try { return await pending; }
+  finally { writes.delete(pending); }
+}
+
+async function performRequest(path, { method = 'GET', body, signal, retry = true, protectedRead = false } = {}) {
   const headers = { Accept: 'application/json' };
   let payload;
 

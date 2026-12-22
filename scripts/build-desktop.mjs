@@ -39,13 +39,20 @@ try {
   fs.rmSync(staging, { recursive: true, force: true });
 }
 
+if (process.argv.includes('--server-only')) process.exit(0);
+
 // 隐去 Rust 依赖和项目源码路径中的本机用户名。
 const remap = '--remap-path-prefix=' + os.homedir() + '=/build';
 if (!(process.env.RUSTFLAGS || '').includes(remap)) {
   process.env.RUSTFLAGS = [process.env.RUSTFLAGS, remap].filter(Boolean).join(' ');
 }
 
-run('cargo', ['tauri', 'build', ...(windows ? ['--target', target, '--bundles', 'nsis'] : [])], root);
+const args = ['tauri', 'build'];
+if (windows) args.push('--target', target, '--bundles', 'nsis');
+if (process.argv.includes('--updater')) {
+  args.push('--config', JSON.stringify({ bundle: { createUpdaterArtifacts: true } }));
+}
+run('cargo', args, root);
 
 const bundle = path.join(root, 'src-tauri', 'target', target || '', 'release', 'bundle');
 console.log('打包完成：', path.join(bundle, windows ? 'nsis' : 'dmg'));

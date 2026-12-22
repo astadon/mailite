@@ -4,6 +4,8 @@ export const shortcuts = {
   r: '回复', a: '全部回复', f: '转发', p: '打印预览', s: '切换星标', '?': '快捷键帮助',
 };
 export const defaults = {
+  updateAuto: true, updateFrequency: 'daily', updateChannel: 'stable', updateDownload: false,
+  updateNotify: true, updateProxy: 'system', updateLast: 0, updateSkip: '', updateLater: '', updateResume: null,
   startup: '', lastAccount: '', lastFolders: {}, folder: 'last', refresh: 60, pageSize: 20, language: 'zh',
   theme: 'system', accent: 'blue', font: 'normal', bodySize: 16, density: 'normal',
   snippets: 1, avatars: true, pane: 'right', sidebar: 0, list: 0, motion: true,
@@ -18,6 +20,8 @@ export const defaults = {
   listCache: 5, bodyCache: 15, diskCache: 500, prefetch: true, fallbackProxy: false, singleKeys: true, keys: {},
 };
 const choices = {
+  updateFrequency: ['startup','daily','weekly'], updateChannel: ['stable','preview'],
+  updateProxy: ['system','direct','custom'],
   folder: ['last','inbox'], refresh: [0,30,60,180,300,600], pageSize: [20,30,50],
   language: ['zh','en'], theme: ['system','light','dark'], accent: ['blue','purple','green','orange'],
   font: ['small','normal','large'], density: ['compact','normal','loose'], snippets: [0,1,2],
@@ -29,7 +33,12 @@ const choices = {
 const record = v => v && typeof v === 'object' && !Array.isArray(v);
 const id = v => typeof v === 'string' && /^[\w-]{1,100}$/.test(v) && !(v in Object.prototype);
 const range = (n, min, max) => Number.isInteger(n) && n >= min && n <= max;
+const updateVersion = value => typeof value === 'string' && /^[0-9][0-9A-Za-z.+-]{0,99}$/.test(value);
 const special = {
+  updateLast: n => range(n,0,Number.MAX_SAFE_INTEGER), updateSkip: updateVersion, updateLater: updateVersion,
+  updateResume: v => record(v) && updateVersion(v.version) && id(v.account) &&
+    typeof v.folder === 'string' && v.folder.length <= 2048 && !/[\r\n\0]/.test(v.folder) &&
+    range(v.uid,0,4294967295) && typeof v.validity === 'string' && v.validity.length <= 32 && range(v.top,0,1e9),
   lastFolders: v => record(v) && Object.entries(v).every(([key,path]) => id(key) &&
     typeof path === 'string' && path.length <= 2048 && !/[\r\n\0]/.test(path)),
   startup: id, lastAccount: id, sender: id, bodySize: n => range(n,12,24),

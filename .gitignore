@@ -12,3 +12,5 @@ src-tauri/gen/
 src-tauri/resources/mailite-server
 src-tauri/resources/mailite-server.exe
 mail-cache.sqlite*
+*.key
+*.key.pub

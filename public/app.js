@@ -1,3 +1,4 @@
+import { createUpdates } from './updates.js';
 import { ui, localize } from './interface-language.js';
 import { defaults, shortcuts, quietNow } from './preferences.js';
 import { openSettings, applyAppearance, installDividers } from './settings.js';
@@ -24,7 +25,7 @@ import {
 } from './mail-format.js';
 import { removeAccountData } from './account-data.js';
 import { createReaderCache } from './loading.js';
-import { api, watchInboxes, attachmentUrl, initSession, rawMessageUrl } from './api.js';
+import { api, finishWrites, watchInboxes, attachmentUrl, initSession, rawMessageUrl } from './api.js';
 import {
   applyContact,
   matchContacts,
@@ -148,6 +149,7 @@ const state = {
 
 const els = {};
 const prefs = structuredClone(defaults);
+let updates;
 const lastSync = new Map(), connectionResults = new Map(), positions = new Map();
 let seenTimer, waitingToRead, saveQueue = Promise.resolve(true);
 let mailboxCache = createMailboxCache(api);
@@ -439,19 +441,50 @@ async function init() {
   updateFilterToggles();
   initSession();
   await initSettings();
+  updates = createUpdates({
+    prefs, sidebarUpdate: els.sidebarUpdate, save: saveSettings, show: showModal, close: closeModal,
+    async prepare(version) {
+      if (document.querySelector('.compose-modal')) throw 'busy';
+      if (!await saveQueue) throw 'save';
+      await finishWrites();
+      if (flagMutationsInFlight || document.querySelector('.compose-modal')) throw 'busy';
+      const updateResume = state.currentAccountId ? {
+        version, account:state.currentAccountId, folder:state.currentFolder,
+        validity:String(state.listCursor?.validity || ''), uid:prefs.position ? state.selectedUid || 0 : 0,
+        top:Math.max(0, Math.round(els.reader.scrollTop)),
+      } : null;
+      if (!await saveSettings({updateResume})) throw 'save';
+      stopPrefetch();
+      cancelInboxPoll();
+      syncInboxStream(true);
+    },
+    async resume() {
+      syncInboxStream();
+      if (prefs.updateResume) await saveSettings({updateResume:null});
+    },
+  });
   startAutoRefresh();
   installDividers(saveSettings);
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
     if (prefs.theme === 'system') applyAppearance(prefs);
   });
   els.reader.addEventListener('scroll', rememberPosition, { passive: true });
-  loadAccounts();
+  const resume = prefs.updateResume;
+  if (resume) void saveSettings({updateResume:null});
+  const restored = resume && (await api.settingsInfo().catch(() => null))?.version === resume.version;
+  await loadAccounts({ selectId:restored ? resume.account : null, initialFolder:restored ? resume.folder : null });
+  if (restored && resume.uid && !state.selectedUid && state.currentAccountId === resume.account &&
+      state.currentFolder === resume.folder && resume.validity && String(state.listCursor?.validity) === resume.validity) {
+    positions.set(positionKey(resume),resume.top);
+    void openMessage(resume.uid,{restoring:true});
+  }
 }
 
 function cacheElements() {
   const ids = [
     'app',
     'sidebar',
+    'sidebar-update',
     'sidebar-toggle',
     'drawer-backdrop',
     'search-input',
@@ -946,7 +979,7 @@ async function handleDelegatedClick(event) {
 
 /* ---------------- 账户与文件夹 ---------------- */
 
-async function loadAccounts({ selectId = null } = {}) {
+async function loadAccounts({ selectId = null, initialFolder = null } = {}) {
   const requestId = ++accountsRequestId;
   try {
     const data = await api.listAccounts();
@@ -988,7 +1021,7 @@ async function loadAccounts({ selectId = null } = {}) {
       (state.currentAccountId && state.accounts.some((item) => item.id === state.currentAccountId)
         ? state.currentAccountId
         : state.accounts.find(a => a.id === prefs.startup)?.id || state.accounts.find(a => a.id === prefs.lastAccount)?.id || state.accounts[0].id);
-    const firstPage = selectAccount(preferred);
+    const firstPage = selectAccount(preferred, preferred === selectId ? initialFolder : null);
     // 当前账户已发起请求。其他账户的未读数无需等首屏，预热仍给首屏让路。
     void pollAccountInboxes(firstPage);
     await firstPage;
@@ -1025,7 +1058,7 @@ function invalidateMailbox() {
   updateBatchBar();
 }
 
-async function selectAccount(accountId) {
+async function selectAccount(accountId, initialFolder = null) {
   if (!accountId) return;
   const account = state.accounts.find((item) => item.id === accountId);
   if (!account) return;
@@ -1047,7 +1080,7 @@ async function selectAccount(accountId) {
   row.classList.add('is-active');
   row.firstElementChild.setAttribute('aria-current', 'true');
   // 恢复上次浏览的文件夹；不存在时回落到收件箱。
-  state.currentFolder = (prefs.folder === 'last' && loadFolderPreference(accountId)) || 'INBOX';
+  state.currentFolder = initialFolder || (prefs.folder === 'last' && loadFolderPreference(accountId)) || 'INBOX';
   const cachedFolders = mailboxCache.folders(accountId);
   state.folders = cachedFolders || [];
   state.folderError = '';
@@ -2167,6 +2200,8 @@ function folderDisplayName(folder) {
 
 function showOnboarding(visible) {
   els.onboarding.hidden = !visible;
+  const updateHost = visible ? els.onboarding : els.sidebar;
+  if (els.sidebarUpdate.parentElement !== updateHost) updateHost.append(els.sidebarUpdate);
   els.app.classList.toggle('no-accounts', visible);
   els.searchInput.disabled = visible;
   els.composeBtn.disabled = visible;
@@ -6050,7 +6085,8 @@ function resetCaches() {
 
 function applySettings(patch) {
   Object.assign(prefs, patch);
-  if (Object.keys(patch).every(k => ['lastAccount','lastFolders'].includes(k))) return;
+  updates?.changed();
+  if (Object.keys(patch).every(k => k.startsWith('update') || ['lastAccount','lastFolders'].includes(k))) return;
   applyAppearance(prefs);
   if (('density' in patch || 'snippets' in patch) && els.messageList.classList.contains('windowed')) {
     renderMessages({ keepPosition: true });
@@ -6139,7 +6175,7 @@ function showSettings() {
   if (document.querySelector('.modal-overlay')) return;
   const exit = () => closeModal(document.querySelector('.modal-overlay'));
   openSettings({
-    p: prefs, icon: createSvgIcon, toast, accounts: () => groupedAccounts().flatMap(g => g.accounts),
+    p: prefs, updates, icon: createSvgIcon, toast, accounts: () => groupedAccounts().flatMap(g => g.accounts),
     show: showModal, close: closeModal, save: saveSettings, flush: () => saveQueue,
     edit(account) { exit(); openAccountModal(account?.provider || '', account); },
     remove(id) { exit(); void removeAccount(id); },

@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "mailite-desktop"
+description = "Mailite main window commands on the current local server only"
+commands.allow = ["set_unread_badge", "check_update", "download_update", "cancel_update", "install_update"]

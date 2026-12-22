@@ -122,7 +122,7 @@ export function openSettings(ctx) {
       if (key === 'signature' || key === 'host') input.maxLength = key === 'host' ? 253 : 2000;
     }
     input.onchange = () => change(key, bool ? input.checked : typeof p[key] === 'number' ? Number(input.value) : input.value,
-      ['language','proxy','fallbackProxy','scope','quiet','privateNotice','pane'].includes(key));
+      ['updateAuto','updateProxy','language','proxy','fallbackProxy','scope','quiet','privateNotice','pane'].includes(key));
     return row(name,input,note);
   }
   const options = (values,unit='') => Object.fromEntries(values.map(n => [n,n+unit]));
@@ -416,8 +416,24 @@ export function openSettings(ctx) {
         const version = el('strong','','Mailite');
         brand.append(version);
         api.settingsInfo().then(info=>version.textContent='Mailite  v'+info.version).catch(()=>{});
+        if (ctx.updates) {
+          block('软件更新|Software updates');
+          const check = action('更新状态|Update status','检查更新|Check for updates',()=>{},' ');
+          const note = check.parentElement.querySelector('small');
+          note.setAttribute('role','status');
+          ctx.updates.bind(check,note);
+          field('updateAuto','自动检查更新|Check automatically');
+          if (p.updateAuto) {
+            field('updateFrequency','检查频率|Check frequency',{startup:'每次启动|At startup',daily:'每天|Daily',weekly:'每周|Weekly'});
+            field('updateDownload','自动下载更新|Download automatically',null,'安装前会询问你|Ask before installing');
+            field('updateNotify','突出显示左下角的更新入口|Highlight available updates');
+          }
+          field('updateChannel','更新通道|Release channel',{stable:'正式版|Stable',preview:'预览版|Preview'});
+          field('updateProxy','更新代理|Update proxy',{system:'系统代理|System',direct:'直连|Direct',custom:'自定义代理|Custom'},
+            p.updateProxy === 'custom' ? '使用「网络与性能」中的主机、端口和代理类型|Uses host, port and type from Network settings' : '');
+        }
         block('项目|Project');
-        for (const [label,path] of [['检查更新|Check for updates','/releases/latest'],['更新日志|Changelog','/releases'],['GitHub',''],['问题反馈|Feedback','/issues/new'],['开源许可证|License','/blob/main/LICENSE']]) {
+        for (const [label,path] of [...(ctx.updates ? [] : [['检查更新|Check for updates','/releases/latest']]),['更新日志|Changelog','/releases'],['GitHub',''],['问题反馈|Feedback','/issues/new'],['开源许可证|License','/blob/main/LICENSE']]) {
           const link = el('a','',tr(label)+' ↗');
           link.target='_blank'; link.rel='noopener noreferrer';
           link.href='https://github.com/astadon/mailite'+path;
@@ -433,6 +449,7 @@ export function openSettings(ctx) {
         break;
       }
     }
+    ctx.updates?.paint();
     panel.scrollTop = scroll;
   }
   render();

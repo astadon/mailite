@@ -112,24 +112,32 @@
         <div class="drawer-backdrop" id="drawer-backdrop"></div>
 
         <aside class="sidebar" id="sidebar" aria-label="账户与文件夹">
-          <section class="sidebar-section">
-            <div class="section-head">
-              <h2>账户</h2>
-              <button class="mini-btn" type="button" data-action="open-add-account" aria-label="添加账户"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>添加</button>
-            </div>
-            <ul class="account-list" id="account-list"></ul>
-          </section>
-          <section class="sidebar-section folders-section">
-            <div class="section-head">
-              <h2>文件夹</h2>
-              <span class="section-status" id="folder-status"></span>
-            </div>
-            <div class="folder-warning" id="folder-warning" hidden>
-              <span role="status"></span>
-              <button type="button" class="mini-btn" data-action="retry-folders" aria-label="重试加载文件夹">重试</button>
-            </div>
-            <ul class="folder-list" id="folder-list"></ul>
-          </section>
+          <div class="sidebar-content">
+            <section class="sidebar-section">
+              <div class="section-head">
+                <h2>账户</h2>
+                <button class="mini-btn" type="button" data-action="open-add-account" aria-label="添加账户"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>添加</button>
+              </div>
+              <ul class="account-list" id="account-list"></ul>
+            </section>
+            <section class="sidebar-section folders-section">
+              <div class="section-head">
+                <h2>文件夹</h2>
+                <span class="section-status" id="folder-status"></span>
+              </div>
+              <div class="folder-warning" id="folder-warning" hidden>
+                <span role="status"></span>
+                <button type="button" class="mini-btn" data-action="retry-folders" aria-label="重试加载文件夹">重试</button>
+              </div>
+              <ul class="folder-list" id="folder-list"></ul>
+            </section>
+          </div>
+          <div class="sidebar-update" id="sidebar-update" hidden>
+            <button class="btn" type="button">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-4-4 4 4 4-4M4 16v4h16v-4"/></svg>
+              <span></span>
+            </button>
+          </div>
         </aside>
 
         <main class="list-pane" id="list-pane" aria-label="邮件列表">
