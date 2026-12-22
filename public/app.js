@@ -6084,6 +6084,8 @@ function resetCaches() {
 }
 
 function applySettings(patch) {
+  const syncChanged = 'profiles' in patch && state.accounts.some(({ id }) =>
+    (prefs.profiles[id]?.sync === false) !== (patch.profiles[id]?.sync === false));
   Object.assign(prefs, patch);
   updates?.changed();
   if (Object.keys(patch).every(k => k.startsWith('update') || ['lastAccount','lastFolders'].includes(k))) return;
@@ -6113,7 +6115,7 @@ function applySettings(patch) {
   state.pageSize = prefs.pageSize;
   if ('pane' in patch) els.app.classList.toggle('show-reader', isNarrow() && state.selectedUid != null);
   if ('refresh' in patch) resetRefreshTimer();
-  if (!prefs.prefetch || !prefs.refresh || !prefs.bodyCache || 'profiles' in patch) stopPrefetch();
+  if (!prefs.prefetch || !prefs.refresh || !prefs.bodyCache || syncChanged) stopPrefetch();
   syncInboxStream();
   if ('profiles' in patch && state.accounts.length) { renderAccounts(); updateListAccount(); }
   if ('badge' in patch) updateDock();
@@ -6125,7 +6127,7 @@ function applySettings(patch) {
   }
   if ('diskCache' in patch) stopPrefetch();
   if ('imageCache' in patch) clearImages();
-  if (networkChanged || ['preload','profiles','concurrency','refresh','oldest'].some(key => key in patch)) cancelInboxPoll();
+  if (networkChanged || syncChanged || ['preload','concurrency','refresh','oldest'].some(key => key in patch)) cancelInboxPoll();
   if (networkChanged || ['listCache','bodyCache','pageSize','oldest','remote','seenDelay'].some(key => key in patch)) resetCaches();
   if (state.currentAccountId && ('pageSize' in patch || 'oldest' in patch)) {
     invalidateMailbox();

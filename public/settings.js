@@ -131,13 +131,19 @@ export function openSettings(ctx) {
   const off = '关闭|Off';
   const normal = '标准|Standard';
   function action(label,caption,fn,description) { return row(label,button(caption,fn),description); }
-  function toggle(label,checked,fn) {
+  function switchControl(checked, onChange) {
     const input = el('input');
     input.type = 'checkbox';
     input.setAttribute('role','switch');
     input.checked = checked;
-    input.onchange = () => fn(input.checked);
-    return row(label,input);
+    input.onchange = () => onChange(input.checked);
+    return input;
+  }
+  function toggle(label,checked,fn) {
+    return row(label,switchControl(checked,fn));
+  }
+  function updateAccountProfile(id, patch) {
+    change('profiles', { ...p.profiles, [id]: { ...p.profiles[id], ...patch } });
   }
   function accountsPage() {
     block('发件与同步|Sending and sync');
@@ -147,7 +153,7 @@ export function openSettings(ctx) {
     for (const account of accounts()) {
       const { id, email } = account;
       const profile = p.profiles[id] || {};
-      const update = patch => change('profiles',{...p.profiles,[id]:{...p.profiles[id],...patch}});
+      const update = patch => updateAccountProfile(id, patch);
       const item = el('details','pref-group pref-account');
       const summary = el('summary','',email);
       summary.draggable = true;
@@ -290,15 +296,41 @@ export function openSettings(ctx) {
         field('confirmClose','丢弃编辑前确认|Confirm discard');
         break;
       case 5: {
-        block('通知|Notifications');
+        block('系统通知|System notifications');
+        const paused = el('p','pref-note',tr('总开关已关闭。账号设置仍可修改，重新开启后生效。|System notifications are off. Account preferences apply when you turn them back on.'));
+        paused.hidden = ctx.notify();
         const enabled = toggle('新邮件系统通知|System notifications',ctx.notify(),async()=> {
-          enabled.disabled=true;
-          await ctx.toggleNotify();
-          enabled.checked=ctx.notify();
-          enabled.disabled=false;
+          enabled.disabled = true;
+          try {
+            await ctx.toggleNotify();
+          } finally {
+            enabled.checked = ctx.notify();
+            paused.hidden = enabled.checked;
+            enabled.disabled = !ctx.supported();
+          }
         });
         enabled.disabled = !ctx.supported();
         if (enabled.disabled) group.append(el('p','pref-note',tr('当前环境不支持系统通知|System notifications unavailable')));
+
+        block('按邮箱账号通知|Notifications by account');
+        group.before(paused);
+        const mailboxes = accounts();
+        if (!mailboxes.length) {
+          const empty = el('div','pref-row');
+          empty.append(el('div','pref-label',tr('添加邮箱账号后可在这里设置通知。|Add a mail account to manage its notifications.')));
+          group.append(empty);
+        }
+        for (const { id, label, email } of mailboxes) {
+          const box = el('div','pref-row');
+          const control = switchControl(p.profiles[id]?.notify !== false, notify => updateAccountProfile(id, { notify }));
+          control.id = 'pref-account-notify-' + id;
+          const name = el('label','pref-label',label || email);
+          name.htmlFor = control.id;
+          if (label && label !== email) name.append(el('small','',email));
+          box.append(name,control);
+          group.append(box);
+        }
+        block('通知内容与行为|Notification behavior');
         field('sound','提示音|Sound');
         field('badge','Dock 未读角标|Dock unread count',null,'macOS 桌面版|macOS desktop');
         field('background','后台接收通知|Notify in background');

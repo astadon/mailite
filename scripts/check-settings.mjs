@@ -40,6 +40,8 @@ try {
     await tab(n);
     assert.equal(await dialog.locator('h3').innerText(),await dialog.locator('[aria-current]').innerText());
   }
+  await tab(5);
+  await dialog.getByText('添加邮箱账号后可在这里设置通知。').waitFor();
   await tab(0);
   await field('language').selectOption('en');
   assert.equal(await dialog.locator('h3').innerText(),'General');
