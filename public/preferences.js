@@ -13,7 +13,7 @@ export const defaults = {
   confirmSend: false, autocomplete: true, confirmClose: true,
   sound: false, showFrom: true, showSubject: true, showPreview: false, badge: true,
   background: true, quiet: false, start: '22:00', end: '08:00', privateNotice: false,
-  proxy: 'direct', scope: 'gmail', proxyAccounts: [], host: '127.0.0.1', port: 7890,
+  proxy: 'system', scope: 'gmail', proxyAccounts: [], host: '127.0.0.1', port: 7890,
   ip: 'auto', timeout: 20, retries: 1, concurrency: 2, preload: true,
   listCache: 5, bodyCache: 1, singleKeys: true, keys: {},
 };

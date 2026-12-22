@@ -11,6 +11,8 @@ let total = 80;
 let push;
 let stopped = false;
 let requests = 0;
+let stalledRead;
+let cancelled = false;
 const row = uid => ({
   uid, subject: '测试邮件 ' + uid, from: { name: '发件人', address: 'test@example.org' },
   date: new Date(1700000000000 + uid * 60000).toISOString(), seen: true, previewLoaded: true, snippet: '摘要',
@@ -28,7 +30,16 @@ const service = {
     const messages = Array.from({ length: Math.min(pageSize, start) }, (_, i) => row(start - i));
     return { messages, total, page, pageSize, validity: '7', nextBeforeUid: messages.at(-1)?.uid, hasMore: start > pageSize };
   },
-  getMessage: (id, { uid }) => ({ ...row(uid), text: '正文内容', attachments: [], to: [] }),
+  getMessage(id, { uid }, { signal }) {
+    if (uid === 79 && !cancelled) {
+      stalledRead = signal;
+      return new Promise((_, reject) => signal.addEventListener('abort', () => {
+        cancelled = true;
+        reject(signal.reason);
+      }));
+    }
+    return { ...row(uid), text: '正文内容 ' + uid, attachments: [], to: [] };
+  },
 };
 const app = await createServer({ dataDir, port: 0, mailService: service });
 let browser;
@@ -67,11 +78,24 @@ try {
   await page.locator('#load-more-btn').click();
   await item(21).waitFor({ state: 'attached' });
   assert.equal(await page.locator('.message-row').count(), 62);
+  await item(79).locator('.message-item').click();
+  for (let i = 0; i < 40 && !stalledRead; i++) await new Promise(resolve => setTimeout(resolve, 50));
+  assert.ok(stalledRead);
+  const previousRequests = requests;
+  push(++total, false);
+  await page.waitForTimeout(450);
+  assert.equal(requests, previousRequests, '正文读取中暂缓实时刷新');
+  await item(78).locator('.message-item').click();
+  await page.getByText('正文内容 78', { exact: true }).waitFor();
+  await item(83).waitFor({ state: 'attached' });
+  assert.ok(cancelled, '切换后应中止旧正文请求');
+  await item(79).locator('.message-item').click();
+  await page.getByText('正文内容 79', { exact: true }).waitFor();
   await page.close();
   for (let i = 0; i < 40 && !stopped; i++) await new Promise(resolve => setTimeout(resolve, 50));
   assert.ok(stopped, '关闭最后一个页面后应停止监听');
   assert.deepEqual(errors, []);
-  console.log('实时插入、连续到信合并、阅读与勾选、滚动锚点和续页通过');
+  console.log('实时插入、连续到信合并、阅读与勾选、滚动锚点、续页、取消旧正文和后台让路通过');
 } finally {
   await browser?.close();
   await app.close();

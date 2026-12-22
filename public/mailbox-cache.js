@@ -35,11 +35,12 @@ export function createMailboxCache(api, now = Date.now, ttl = 300_000) {
     }
   }
 
-  const fetchPage = singleFlight(async (_, id, folder, pageSize, version) => {
+  async function requestPage(_, id, folder, pageSize, version, signal) {
     const previous = read(id, folder, pageSize);
     const known = new Map(previous?.messages.map(row => [row.uid, row]));
     const sync = { validity: previous?.validity, known: [...known.keys()] };
-    const data = await api.listMessages(id, { folder, page: 1, pageSize, sync });
+    const data = await api.listMessages(id, { folder, page: 1, pageSize, sync, ...(signal ? { signal } : {}) });
+    signal?.throwIfAborted();
     data.messages = data.messages.map(row => {
       if (!row.unchanged) return row;
       const old = known.get(row.uid);
@@ -54,7 +55,8 @@ export function createMailboxCache(api, now = Date.now, ttl = 300_000) {
       if (pages.size > 32) pages.delete(pages.keys().next().value);
     }
     return data;
-  });
+  }
+  const fetchPage = singleFlight(requestPage);
 
   const fetchFolders = singleFlight(async (_, id, version, signal) => {
     const data = await api.listFolders(id, false, signal);
@@ -87,7 +89,8 @@ export function createMailboxCache(api, now = Date.now, ttl = 300_000) {
       }
       return fetchFolders(JSON.stringify([id, version]), id, version, signal);
     },
-    refresh(id, folder, pageSize) {
+    refresh(id, folder, pageSize, signal) {
+      if (signal) return requestPage(null, id, folder, pageSize, versions.get(id), signal);
       const version = versions.get(id);
       return fetchPage(JSON.stringify([id, folder, pageSize, version]), id, folder, pageSize, version);
     },

@@ -21,36 +21,70 @@ function fixture(failure) {
   return { attempts, create };
 }
 
-test('Gmail 首地址超时会释放连接并切到不同 IPv4，保持证书域名和读写超时', async () => {
-  const { attempts, create } = fixture({ code: 'CONNECT_TIMEOUT' });
-  const result = await connectImap(gmail, create, async () => [ipv4[0], ...ipv4]);
-  assert.equal(attempts.length, 2);
-  assert.ok(attempts[0].closed);
-  assert.equal(attempts[0].options.connectionTimeout, 5000);
-  assert.equal(result.options.host, ipv4[1].address);
-  assert.ok(result.options.connectionTimeout <= gmail.timeoutMs);
+function simulateTls(winner) {
+  const sockets = [];
+  const dial = options => {
+    const socket = Object.assign(new EventEmitter(), {
+      options, destroyed: false, destroy() { this.destroyed = true; },
+    });
+    sockets.push(socket);
+    if (options.host === winner) queueMicrotask(() => socket.emit('secureConnect'));
+    return socket;
+  };
+  return { dial, sockets };
+}
+
+test('Gmail 双地址同时握手，仅最快的 TLS 连接交给 IMAP 登录', async () => {
+  const { attempts, create } = fixture();
+  const { dial, sockets } = simulateTls(ipv4[1].address);
+  const result = await connectImap(gmail, create, async () => [ipv4[0], ...ipv4], dial);
+  assert.equal(attempts.length, 1);
+  assert.equal(sockets.length, 2);
+  assert.ok(sockets[0].destroyed);
+  assert.equal(sockets[1].destroyed, false);
+  assert.ok(sockets.every(socket => socket.options.servername === gmail.host && socket.options.rejectUnauthorized));
   const actual = createImapClient(result.options);
-  assert.equal(actual.servername, gmail.host);
-  assert.equal(actual.options.tls.rejectUnauthorized, true);
+  assert.equal(actual.options.transport.connect({}, () => {}), sockets[1]);
   assert.equal(actual.options.socketTimeout, gmail.timeoutMs);
-  attempts[0].emit('error', new Error('late error'));
+  sockets[0].emit('error', new Error('late error'));
   assert.equal(result.closed, false);
 });
 
-test('双栈网络优先跨地址族回退，只有 IPv6 也可以连接', async () => {
+test('双栈网络优先跨地址族并行，只有 IPv6 也可以连接', async () => {
   const v6 = { address: '2001:db8::1', family: 6 };
-  const { create } = fixture({ code: 'ENETUNREACH', syscall: 'connect' });
-  const result = await connectImap(gmail, create, async () => [...ipv4, v6]);
-  assert.equal(result.options.host, v6.address);
+  const { create } = fixture();
+  const { dial, sockets } = simulateTls(v6.address);
+  await connectImap(gmail, create, async () => [...ipv4, v6], dial);
+  assert.deepEqual(sockets.map(s => s.options.host), [ipv4[0].address, v6.address]);
   const single = await connectImap(gmail, fixture().create, async () => [v6]);
   assert.equal(single.options.host, v6.address);
   assert.ok(single.options.connectionTimeout > 5000);
 });
 
+test('Gmail 并行握手超时或取消，释放所有连接，不发送认证信息', async () => {
+  for (const abort of [false, true]) {
+    const { dial, sockets } = simulateTls();
+    const controller = new AbortController();
+    const pending = connectImap({ ...gmail, signal: controller.signal, timeoutMs: 100 }, () => assert.fail(), async () => ipv4, dial);
+    if (abort) setImmediate(() => controller.abort());
+    await assert.rejects(pending, abort ? { name: 'AbortError' } : { code: 'CONNECT_TIMEOUT' });
+    assert.equal(sockets.length, 2);
+    assert.ok(sockets.every(socket => socket.destroyed));
+  }
+});
+
+test('禁用重试时只用首选地址，代理连接不绕过代理', async () => {
+  for (const proxy of [undefined, 'http://localhost:7890']) {
+    const { create, attempts } = fixture();
+    await connectImap({ ...gmail, retries: 0, proxy }, create, async () => ipv4, () => assert.fail());
+    assert.equal(attempts[0].options.host, proxy ? gmail.host : ipv4[0].address);
+  }
+});
+
 test('认证失败、证书失败和已连接后的问候超时不重试', async () => {
   for (const error of [{ authenticationFailed: true }, { code: 'CERT_HAS_EXPIRED' }, { code: 'GREETING_TIMEOUT' }]) {
     const { attempts, create } = fixture(error);
-    await assert.rejects(connectImap(gmail, create, async () => ipv4), e => e === error);
+    await assert.rejects(connectImap(gmail, create, async () => ipv4, simulateTls(ipv4[0].address).dial), e => e === error);
     assert.equal(attempts.length, 1);
     assert.ok(attempts[0].closed);
   }
@@ -86,4 +120,24 @@ test('后台轮询取消后，切入同一账户的前台请求仍可使用正�
   connected();
   assert.equal((await foreground)[0].unread, 7);
   assert.equal(connect.mock.callCount(), 1);
+});
+
+test('并行 TLS 的单路网络重置不影响另一地址，证书错误立即终止', async () => {
+  for (const code of ['ECONNRESET', 'CERT_HAS_EXPIRED']) {
+    const { sockets, dial } = simulateTls(ipv4[1].address);
+    const { attempts, create } = fixture();
+    const pending = connectImap(gmail, create, async () => ipv4, options => {
+      const socket = dial(options);
+      if (options.host === ipv4[0].address) queueMicrotask(() => socket.emit('error', Object.assign(new Error(code), { code })));
+      return socket;
+    });
+    if (code === 'ECONNRESET') {
+      await pending;
+      assert.equal(attempts.length, 1);
+    } else {
+      await assert.rejects(pending, { code });
+      assert.equal(attempts.length, 0);
+      assert.ok(sockets.every(s => s.destroyed));
+    }
+  }
 });

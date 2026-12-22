@@ -14,10 +14,10 @@ const SNIPPET_MAX_LENGTH = 160;
 const IDLE_CONNECTION_MS = 5 * 60 * 1000;
 
 export function createImapClient({ host, port, secure, user, pass, timeoutMs = 15000,
-  connectionTimeout = timeoutMs, proxy, servername, watch = false }) {
+  connectionTimeout = timeoutMs, proxy, servername, transport, watch = false }) {
   return new ImapFlow({
     host,
-    servername, proxy,
+    servername, proxy, transport,
     port,
     secure: Boolean(secure),
     auth: { user, pass },
@@ -38,7 +38,7 @@ export async function watchImapInbox(account, timeoutMs, signal, notify) {
   signal.addEventListener('abort', stop, { once: true });
   try {
     signal.throwIfAborted();
-    await connectImap(accountCredentials(account, timeoutMs), options => {
+    await connectImap({ ...accountCredentials(account, timeoutMs), signal }, options => {
       signal.throwIfAborted();
       client = createImapClient({ ...options, watch: true });
       return client;
@@ -134,7 +134,7 @@ function scheduleIdleClose(entry) {
   if (typeof entry.timer.unref === 'function') entry.timer.unref();
 }
 
-function createPoolEntry(account, timeoutMs, key) {
+function createPoolEntry(account, timeoutMs, key, channel) {
   const entry = {
     key,
     client: null,
@@ -142,12 +142,15 @@ function createPoolEntry(account, timeoutMs, key) {
     active: 0,
     timer: null,
     connecting: null,
+    handshake: channel === 'reader' ? new AbortController() : null,
   };
   const onClosed = () => {
     entry.state = 'closed';
     dropPoolEntry(entry);
   };
-  entry.connecting = connectImap(accountCredentials(account, timeoutMs), createImapClient)
+  const credentials = accountCredentials(account, timeoutMs);
+  if (entry.handshake) credentials.signal = entry.handshake.signal;
+  entry.connecting = connectImap(credentials, createImapClient)
     .then(client => {
       entry.client = client;
       client.on('close', onClosed);
@@ -168,6 +171,12 @@ async function acquirePoolEntry(account, timeoutMs, channel, signal) {
   signal?.throwIfAborted();
   const key = poolKey(account, channel);
   let entry = imapPool.get(key);
+  // 新点击可能在上一请求的断开通知之前到达，不让它排在旧 FETCH 后面。
+  if (channel === 'reader' && entry?.state === 'open' && entry.active > 0) {
+    entry.retired = true;
+    dropPoolEntry(entry);
+    entry = null;
+  }
   if (entry && entry.state === 'open' && !entry.client.usable) {
     closePoolEntry(entry);
     entry = null;
@@ -177,7 +186,7 @@ async function acquirePoolEntry(account, timeoutMs, channel, signal) {
     entry = null;
   }
   if (!entry) {
-    entry = createPoolEntry(account, timeoutMs, key);
+    entry = createPoolEntry(account, timeoutMs, key, channel);
     imapPool.set(key, entry);
   }
   // 握手中的等待者也持有连接。旧轮询取消时不能登出前台正在等待的连接。
@@ -215,7 +224,19 @@ function waitForConnection(connecting, signal) {
 
 function releasePoolEntry(entry) {
   entry.active = Math.max(0, entry.active - 1);
-  if (entry.state === 'open' && entry.active === 0) scheduleIdleClose(entry);
+  // 快速切信可接管尚未登录的连接。短暂等待后仍无读者则撤销握手。
+  if (entry.state === 'connecting' && entry.handshake && !entry.active) {
+    entry.timer = setTimeout(() => {
+      if (entry.active || entry.state !== 'connecting') return;
+      dropPoolEntry(entry);
+      entry.handshake.abort();
+    }, 200);
+    entry.timer.unref?.();
+  }
+  if (entry.state === 'open' && entry.active === 0) {
+    if (entry.retired) closePoolEntry(entry);
+    else scheduleIdleClose(entry);
+  }
 }
 
 /** 同一条连接允许并发命令，邮箱锁由 ImapFlow 内部排队协调；空闲 5 分钟后自动登出释放。 */
@@ -806,59 +827,116 @@ function attachmentMetadata(parsed) {
   }));
 }
 
+// 正文独占 reader 通道。只对复用连接上的只读阶段做一次断线恢复。
+function discardReader(entry) {
+  entry.state = 'closed';
+  dropPoolEntry(entry);
+  entry.client.close();
+}
+
+async function probeReader(client) {
+  let timer;
+  try {
+    await Promise.race([
+      client.noop(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(Object.assign(new Error('Reader timeout'), { code: 'ETIMEOUT' })), 2000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function withReader(account, { signal, timeoutMs = IMAP_TIMEOUT_MS }, read) {
+  for (let attempt = 0; ; attempt++) {
+    const entry = await acquirePoolEntry(account, timeoutMs, 'reader', signal);
+    const reused = entry.lastRead != null;
+    let canReplay = reused && !attempt && account.network?.retries !== 0;
+    const cancel = () => {
+      if (entry.active === 1 && entry.state === 'open') discardReader(entry);
+    };
+    signal?.addEventListener('abort', cancel, { once: true });
+    try {
+      signal?.throwIfAborted();
+      if (reused && Date.now() - entry.lastRead >= 15000) await probeReader(entry.client);
+      signal?.throwIfAborted();
+      const result = await read(entry.client, () => { canReplay = false; });
+      entry.lastRead = Date.now();
+      return result;
+    } catch (error) {
+      signal?.throwIfAborted();
+      const disconnected = !entry.client.usable || ['NoConnection','ConnectionClosed','ECONNRESET',
+        'EPIPE','ETIMEDOUT','ETIMEOUT','ESOCKETTIMEDOUT'].includes(error?.code);
+      if (!disconnected || error instanceof MailError || error?.authenticationFailed) throw error;
+      cancel();
+      if (!canReplay) throw error;
+    } finally {
+      signal?.removeEventListener('abort', cancel);
+      releasePoolEntry(entry);
+    }
+  }
+}
+
 /** 获取整封邮件详情，将未读邮件标记为已读，并用 security 层消毒 HTML。 */
 export async function fetchImapMessage(account, { folder, uid, peek = false, allowRemoteImages = false }, options = {}) {
-  return withImapClient(
-    account,
-    async (client) => {
-      const lock = await client.getMailboxLock(folder);
-      try {
-        const raw = await client.fetchOne(String(uid), { uid: true, flags: true, source: true }, { uid: true });
-        if (!raw || !raw.source) throw new MailError(404, '邮件不存在或已被删除。');
+  const { signal } = options;
+  let validity;
+  return withReader(account, options, async (client, stopReplay) => {
+    const lock = await client.getMailboxLock(folder);
+    try {
+      signal?.throwIfAborted();
+      const current = client.mailbox?.uidValidity;
+      if (validity != null && current !== validity) throw new MailError(409, '文件夹已重建，请刷新列表。');
+      validity = current;
+      const raw = await client.fetchOne(String(uid), { uid: true, flags: true, source: true }, { uid: true });
+      signal?.throwIfAborted();
+      stopReplay();
+      if (!raw || !raw.source) throw new MailError(404, '邮件不存在或已被删除。');
 
-        const parsed = await simpleParser(raw.source, {
-          keepCidLinks: true,
-          skipTextToHtml: true,
-        });
-        let seen = Boolean(raw.flags?.has('\\Seen'));
-        const flagged = Boolean(raw.flags?.has('\\Flagged'));
-        if (!seen && !peek) {
-          try {
-            await client.messageFlagsAdd(String(uid), ['\\Seen'], { uid: true, silent: true });
-            seen = true;
-          } catch {
-            // 标记已读失败不阻止阅读正文。
-          }
+      const parsed = await simpleParser(raw.source, {
+        keepCidLinks: true,
+        skipTextToHtml: true,
+      });
+      signal?.throwIfAborted();
+      let seen = Boolean(raw.flags?.has('\\Seen'));
+      const flagged = Boolean(raw.flags?.has('\\Flagged'));
+      if (!seen && !peek) {
+        try {
+          await client.messageFlagsAdd(String(uid), ['\\Seen'], { uid: true, silent: true });
+          seen = true;
+        } catch {
+          // 标记已读失败不阻止阅读正文。
         }
-
-        const htmlWithInlineImages = inlineCidImages(parsed.html || '', parsed.attachments || []);
-        const sanitized = sanitizeMailHtml(htmlWithInlineImages, {
-          allowRemoteImages: Boolean(allowRemoteImages),
-        });
-        const text = parsed.text && parsed.text.trim() ? parsed.text : htmlToPlainText(parsed.html || '');
-        const fromList = formatAddressList(parsed.from);
-
-        return {
-          uid: raw.uid,
-          folder,
-          subject: parsed.subject || '',
-          from: fromList[0] || { name: '', address: '' },
-          to: formatAddressList(parsed.to),
-          cc: formatAddressList(parsed.cc),
-          date: toIsoDate(parsed.date || raw.internalDate),
-          seen,
-          flagged,
-          text,
-          html: sanitized.html,
-          attachments: attachmentMetadata(parsed),
-          blockedRemoteImages: sanitized.blockedRemoteImages,
-        };
-      } finally {
-        lock.release();
       }
-    },
-    options,
-  );
+
+      signal?.throwIfAborted();
+      const htmlWithInlineImages = inlineCidImages(parsed.html || '', parsed.attachments || []);
+      const sanitized = sanitizeMailHtml(htmlWithInlineImages, {
+        allowRemoteImages: Boolean(allowRemoteImages),
+      });
+      const text = parsed.text && parsed.text.trim() ? parsed.text : htmlToPlainText(parsed.html || '');
+      const fromList = formatAddressList(parsed.from);
+
+      return {
+        uid: raw.uid,
+        folder,
+        subject: parsed.subject || '',
+        from: fromList[0] || { name: '', address: '' },
+        to: formatAddressList(parsed.to),
+        cc: formatAddressList(parsed.cc),
+        date: toIsoDate(parsed.date || raw.internalDate),
+        seen,
+        flagged,
+        text,
+        html: sanitized.html,
+        attachments: attachmentMetadata(parsed),
+        blockedRemoteImages: sanitized.blockedRemoteImages,
+      };
+    } finally {
+      lock.release();
+    }
+  });
 }
 
 /** 获取整封邮件的原始 RFC822 内容，用于下载 .eml 原文。 */

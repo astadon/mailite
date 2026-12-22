@@ -384,8 +384,21 @@ export async function createServer({
       const allowRemoteImages = ['1', 'true', 'yes'].includes(
         String(requestUrl.searchParams.get('allowRemoteImages') || '').toLowerCase(),
       );
-      const message = await callService(() => service.getMessage(id, { folder, uid, allowRemoteImages, ...(requestUrl.searchParams.get('peek') === '1' ? { peek: true } : {}) }));
-      return sendJson(res, 200, message);
+      const controller = new AbortController();
+      const cancel = () => controller.abort();
+      req.once('aborted', cancel);
+      res.once('close', cancel);
+      try {
+        const message = await callService(() => service.getMessage(id, {
+          folder, uid, allowRemoteImages, ...(requestUrl.searchParams.get('peek') === '1' ? { peek: true } : {}),
+        }, { signal: controller.signal }));
+        if (!controller.signal.aborted) return sendJson(res, 200, message);
+      } catch (error) {
+        if (!controller.signal.aborted) throw error;
+      } finally {
+        req.off('aborted', cancel);
+        res.off('close', cancel);
+      }
     }
 
     const sendMatch = pathname.match(/^\/api\/accounts\/([^/]+)\/send$/);

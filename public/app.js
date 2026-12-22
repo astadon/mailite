@@ -165,6 +165,8 @@ let searchTimer = null;
 let releaseMailBody = null;
 let navigationTimer = null;
 let readerPending = false;
+let readerController;
+let lowPriority = new AbortController();
 let fieldCounter = 0;
 let lastInboxUnread = null;
 let lastAutoRefreshAt = 0;
@@ -220,6 +222,10 @@ function queueInboxChange(event) {
 
 function flushInboxChanges() {
   liveTimer = null;
+  if (readerPending) {
+    liveTimer = setTimeout(flushInboxChanges, 300);
+    return;
+  }
   const background = new Set();
   for (const [id, event] of pendingChanges) {
     if (!state.accounts.some(account => account.id === id) || prefs.profiles[id]?.sync === false) {
@@ -1006,7 +1012,7 @@ function endFlagMutation() {
 }
 
 async function autoRefresh() {
-  if (!prefs.refresh) return;
+  if (readerPending || !prefs.refresh) return;
   if (Date.now() - lastAutoRefreshAt < 15_000) return;
   const visible = document.visibilityState === 'visible';
   // 窗口隐藏时仅在开启系统通知的情况下继续轮询，其余场景保持静止。
@@ -1278,14 +1284,20 @@ function pollAccountInboxes(firstPage, only) {
   let next = 0;
   let warm = 0;
   async function worker() {
-    while (next < others.length && !controller.signal.aborted) await check(others[next++]);
+    while (next < others.length && !controller.signal.aborted) {
+      if (readerPending) {
+        await new Promise(resolve => setTimeout(resolve, 200));
+        continue;
+      }
+      await check(others[next++]);
+    }
     await firstPage;
     while (warm < ready.length && !controller.signal.aborted) {
       const account = ready[warm++];
-      if (!background(account) || document.hidden || state.loadingMessages ||
+      if (readerPending || !background(account) || document.hidden || state.loadingMessages ||
           mailboxCache.read(account.id, 'INBOX', state.pageSize)) continue;
       try {
-        await mailboxCache.refresh(account.id, 'INBOX', state.pageSize);
+        await mailboxCache.refresh(account.id, 'INBOX', state.pageSize, lowPriority.signal);
       } catch {
         // 预热失败时由用户下一次打开收件箱重新获取。
       }
@@ -2151,11 +2163,12 @@ function schedulePreviews(id, folder, data, requestId, signal) {
       schedulePreviews(id, folder, data, requestId, signal);
       return;
     }
+    const prioritySignal = lowPriority.signal;
     const pending = data.messages.filter(row => !row.previewLoaded);
     if (!pending.length) return;
     try {
       const result = await api.listMessages(id, {
-        folder, page: 1, pageSize: data.pageSize, signal,
+        folder, page: 1, pageSize: data.pageSize, signal: AbortSignal.any?.([signal, prioritySignal]) ?? signal,
         sync: { validity: data.validity, previews: pending.map(row => row.uid) },
       });
       if (signal.aborted || requestId !== messagesRequestId) return;
@@ -2172,7 +2185,7 @@ function schedulePreviews(id, folder, data, requestId, signal) {
         if (line && snippet && !line.querySelector('.message-snippet')) appendSnippet(line, snippet);
       }
     } catch {
-      // 摘要失败不影响列表，下轮同步时重试。
+      if (prioritySignal.aborted && !signal.aborted) schedulePreviews(id, folder, data, requestId, signal);
     }
   }, 200);
 }
@@ -2906,12 +2919,14 @@ function openMessage(uid, { keyboard = false, preview = null, force = false, rem
 
   clearTimeout(navigationTimer);
   navigationTimer = null;
+  readerController?.abort();
+  readerController = new AbortController();
   const requestId = ++messageRequestId;
   state.selectedUid = uid;
   state.activeUid = uid;
   updateSelectionInList();
   updateActiveInList();
-  const options = { folder, uid, allowRemoteImages: remote, peek: prefs.seenDelay !== 0 };
+  const options = { folder, uid, signal: readerController.signal, allowRemoteImages: remote, peek: prefs.seenDelay !== 0 };
   const row = state.messages.find(item => item.uid === uid);
   const summary = row || preview;
   const cached = readerCache.getCached(accountId, options, summary);
@@ -3473,6 +3488,10 @@ function createReaderArticle(message) {
 }
 
 function setReaderPending(pending) {
+  if (pending && !readerPending) {
+    lowPriority.abort();
+    lowPriority = new AbortController();
+  }
   readerPending = pending;
   if (pending) els.reader.setAttribute('aria-busy', 'true');
   else els.reader.removeAttribute('aria-busy');
@@ -3572,6 +3591,8 @@ function renderReaderPlaceholder() {
 }
 
 function closeReader() {
+  readerController?.abort();
+  readerController = null;
   waitingToRead = null;
   clearTimeout(seenTimer);
   clearTimeout(navigationTimer);

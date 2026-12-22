@@ -54,7 +54,9 @@ export function createReaderCache(fetchMessage, { ttl = 60000, capacity = 12 } =
       const version = generation;
       const key = keyFor(id, options);
       entries.delete(key);
-      const message = await fetchOnce(key, id, options);
+      // A → B → A 时，不能让最后一次点击复用已取消的第一次请求。
+      const message = options.signal ? await fetchMessage(id, options) : await fetchOnce(key, id, options);
+      options.signal?.throwIfAborted();
       if (ttl && generation === version && message.seen &&
           (message.html?.length || 0) + (message.text?.length || 0) <= 512 * 1024) {
         entries.set(key, { message: { ...message }, expires: Date.now() + ttl });

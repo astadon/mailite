@@ -163,13 +163,14 @@ export const api = {
   },
 
   /** 邮件详情（allowRemoteImages 为真时放行远程图片） */
-  getMessage: (id, { folder, uid, peek, allowRemoteImages = false }) => {
+  getMessage: (id, { folder, uid, peek, signal, allowRemoteImages = false }) => {
     const query = new URLSearchParams();
     query.set('folder', folder);
     if (peek) query.set('peek', '1');
     if (allowRemoteImages) query.set('allowRemoteImages', '1');
     return request(
       `/api/accounts/${encodeURIComponent(id)}/messages/${encodeURIComponent(uid)}?${query.toString()}`,
+      { signal },
     );
   },
 

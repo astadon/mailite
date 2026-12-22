@@ -293,7 +293,7 @@ export class MailService {
     }
   }
 
-  async getMessage(accountId, { folder, uid, peek = false, allowRemoteImages = false } = {}) {
+  async getMessage(accountId, { folder, uid, peek = false, allowRemoteImages = false } = {}, { signal } = {}) {
     const account = this.#requireAccount(accountId);
     const normalized = {
       folder: normalizeFolder(folder),
@@ -302,8 +302,9 @@ export class MailService {
       allowRemoteImages: Boolean(allowRemoteImages),
     };
     try {
-      return await this.#imap.getMessage(account, normalized, { timeoutMs: account.network.timeoutMs || this.#mailTimeoutMs });
+      return await this.#imap.getMessage(account, normalized, { signal, timeoutMs: account.network.timeoutMs || this.#mailTimeoutMs });
     } catch (error) {
+      if (signal?.aborted) throw error;
       throw this.#mapImapError(error, '读取邮件', account);
     }
   }

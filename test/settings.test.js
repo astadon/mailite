@@ -40,6 +40,12 @@ test('勿扰时段可跨午夜，结束时立即恢复',()=>{
 
 test('代理范围隔离，系统代理不可用时不会悄悄直连',()=>{
   const gmail = {provider:'gmail',id:'g'}, qq = {provider:'qq',id:'q'};
+  const system = () => 'socks5://127.0.0.1:7890';
+  assert.equal(defaults.proxy, 'system');
+  assert.equal(defaults.scope, 'gmail');
+  assert.equal(networkFor(gmail, {}, system).proxy, system());
+  assert.equal(networkFor(qq, {}, system).proxy, undefined);
+  assert.equal(networkFor(gmail, {proxy:'direct'}, system).proxy, undefined);
   const p = {proxy:'socks5',port:1080};
   assert.equal(networkFor(gmail,p).proxy,'socks5://127.0.0.1:1080');
   assert.equal(networkFor(qq,p).proxy,undefined);
