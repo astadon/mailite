@@ -11,7 +11,7 @@ use serde_json::Value;
 const KEY_BYTES: usize = 32;
 const CONFIG_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerConfig {
     pub host: String,
@@ -48,7 +48,7 @@ pub struct PublicAccount {
     pub created_at: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 struct ConfigFile {
     #[serde(default)]
     version: u32,
@@ -92,16 +92,19 @@ pub fn resolve_data_dir() -> Result<PathBuf, String> {
         let appdata = std::env::var_os("APPDATA")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("USERPROFILE")
-                .filter(|value| !value.is_empty())
-                .map(|home| PathBuf::from(home).join("AppData").join("Roaming")))
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .filter(|value| !value.is_empty())
+                    .map(|home| PathBuf::from(home).join("AppData").join("Roaming"))
+            })
             .ok_or_else(|| "无法确定 Windows 应用数据目录。".to_string())?;
         Ok(appdata.join("mailite"))
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let config_home = std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| format!("{home}/.config"));
+        let config_home =
+            std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| format!("{home}/.config"));
         Ok(Path::new(&config_home).join("mailite"))
     }
 }
@@ -133,7 +136,8 @@ impl ConfigStore {
             Some(dir) => dir,
             None => resolve_data_dir()?,
         };
-        fs::create_dir_all(&data_dir).map_err(|_| "无法创建数据目录，请检查写入权限。".to_string())?;
+        fs::create_dir_all(&data_dir)
+            .map_err(|_| "无法创建数据目录，请检查写入权限。".to_string())?;
         set_private_permissions(&data_dir, 0o700)?;
 
         let key = load_or_create_key(&data_dir)?;
@@ -178,7 +182,7 @@ fn load_or_create_key(data_dir: &Path) -> Result<[u8; KEY_BYTES], String> {
     if key_path.exists() {
         let bytes = fs::read(&key_path).map_err(|_| "读取密钥文件 key.bin 失败。".to_string())?;
         if bytes.len() != KEY_BYTES {
-            return Err("密钥文件 key.bin 已损坏，请删除后重新添加账户。".to_string());
+            return Err("密钥文件 key.bin 无效，请检查原始备份。".to_string());
         }
         set_private_permissions(&key_path, 0o600)?;
         let mut key = [0u8; KEY_BYTES];
@@ -186,6 +190,9 @@ fn load_or_create_key(data_dir: &Path) -> Result<[u8; KEY_BYTES], String> {
         return Ok(key);
     }
 
+    if data_dir.join("config.json").exists() {
+        return Err("找不到原配置密钥，已保留配置文件。".into());
+    }
     let mut key = [0u8; KEY_BYTES];
     getrandom::fill(&mut key).map_err(|_| "生成加密密钥失败。".to_string())?;
     fs::write(&key_path, key).map_err(|_| "写入密钥文件 key.bin 失败。".to_string())?;
@@ -202,23 +209,12 @@ fn load_config(data_dir: &Path) -> Result<ConfigFile, String> {
     }
 
     let raw = fs::read_to_string(&config_path).map_err(|_| "读取配置文件失败。".to_string())?;
-    match serde_json::from_str::<ConfigFile>(&raw) {
-        Ok(config) => Ok(config),
-        Err(_) => {
-            // 配置损坏：备份后重建空配置，避免应用无法启动。
-            let backup = data_dir.join(format!(
-                "config.json.bak-{}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|value| value.as_millis())
-                    .unwrap_or(0)
-            ));
-            let _ = fs::rename(&config_path, backup);
-            let config = ConfigFile::default();
-            write_config(data_dir, &config)?;
-            Ok(config)
-        }
+    let config =
+        serde_json::from_str::<ConfigFile>(&raw).map_err(|_| "无法读取配置，已保留原文件。")?;
+    if config.version != CONFIG_VERSION {
+        return Err("不支持的配置版本。".into());
     }
+    Ok(config)
 }
 
 fn write_config(data_dir: &Path, config: &ConfigFile) -> Result<(), String> {
@@ -232,8 +228,12 @@ fn write_config(data_dir: &Path, config: &ConfigFile) -> Result<(), String> {
         serde_json::to_string_pretty(&payload).map_err(|_| "序列化配置失败。".to_string())?
     );
     let config_path = data_dir.join("config.json");
-    fs::write(&config_path, text).map_err(|_| "保存配置失败，请检查数据目录的写入权限。".to_string())?;
-    set_private_permissions(&config_path, 0o600)?;
+    use std::io::Write;
+    let mut tmp = tempfile::NamedTempFile::new_in(data_dir).map_err(|_| "创建临时配置失败")?;
+    tmp.write_all(text.as_bytes())
+        .and_then(|_| tmp.as_file().sync_all())
+        .map_err(|_| "写入配置失败")?;
+    tmp.persist(config_path).map_err(|_| "保存配置失败")?;
     Ok(())
 }
 
@@ -245,7 +245,10 @@ fn decode_base64(value: &str) -> Result<Vec<u8>, String> {
 }
 
 #[allow(dead_code)]
-fn decrypt_secret_with_key(key: &[u8; KEY_BYTES], payload: &str) -> Result<String, String> {
+pub(crate) fn decrypt_secret_with_key(
+    key: &[u8; KEY_BYTES],
+    payload: &str,
+) -> Result<String, String> {
     let mut parts = payload.split(':');
     let version = parts.next().unwrap_or_default();
     let iv = parts.next().unwrap_or_default();
@@ -262,12 +265,13 @@ fn decrypt_secret_with_key(key: &[u8; KEY_BYTES], payload: &str) -> Result<Strin
         return Err("密文格式不正确。".to_string());
     }
 
-    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| "凭据解密失败，密钥文件可能已损坏。".to_string())?;
+    let cipher = Aes256Gcm::new_from_slice(key)
+        .map_err(|_| "凭据解密失败，密钥文件可能已损坏。".to_string())?;
     let mut sealed = data;
     sealed.extend_from_slice(&tag);
     let plain = cipher
         .decrypt(Nonce::from_slice(&iv), sealed.as_slice())
-        .map_err(|_| "凭据解密失败，密钥文件可能已损坏，请删除 key.bin 后重新添加账户。".to_string())?;
+        .map_err(|_| "凭据解密失败，请检查原始密钥及配置备份。".to_string())?;
     String::from_utf8(plain).map_err(|_| "凭据内容不是有效的 UTF-8 文本。".to_string())
 }
 
@@ -279,7 +283,9 @@ mod tests {
     fn encrypt_for_test(key: &[u8; KEY_BYTES], plain: &str) -> String {
         let cipher = Aes256Gcm::new_from_slice(key).unwrap();
         let iv = [7u8; 12];
-        let encrypted = cipher.encrypt(Nonce::from_slice(&iv), plain.as_bytes()).unwrap();
+        let encrypted = cipher
+            .encrypt(Nonce::from_slice(&iv), plain.as_bytes())
+            .unwrap();
         let (data, tag) = encrypted.split_at(encrypted.len() - 16);
         format!(
             "v1:{}:{}:{}",
@@ -297,7 +303,10 @@ mod tests {
             *byte = u8::from_str_radix(&key_hex[index * 2..index * 2 + 2], 16).unwrap();
         }
         let payload = "v1:AAECAwQFBgcICQoL:c/zYWMdSBWQoxrbdlLJtUg==:JnKmNrWEsWj6LuXvnNhKXg==";
-        assert_eq!(decrypt_secret_with_key(&key, payload).unwrap(), "app-password-123");
+        assert_eq!(
+            decrypt_secret_with_key(&key, payload).unwrap(),
+            "app-password-123"
+        );
     }
 
     #[test]
@@ -330,14 +339,121 @@ mod tests {
             }],
             "preferences": {}
         });
-        fs::write(dir.join("config.json"), serde_json::to_string_pretty(&config).unwrap()).unwrap();
+        fs::write(
+            dir.join("config.json"),
+            serde_json::to_string_pretty(&config).unwrap(),
+        )
+        .unwrap();
 
         let store = ConfigStore::open(Some(dir.clone())).unwrap();
         let accounts = store.list_public_accounts();
         assert_eq!(accounts.len(), 1);
         assert_eq!(accounts[0].email, "me@example.com");
-        assert_eq!(store.decrypt_secret(&store.config.accounts[0].secret).unwrap(), "app-password");
+        assert_eq!(
+            store
+                .decrypt_secret(&store.config.accounts[0].secret)
+                .unwrap(),
+            "app-password"
+        );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+impl ConfigStore {
+    pub fn preferences(&self) -> Value {
+        self.config.preferences.clone()
+    }
+    fn commit(&mut self, next: ConfigFile) -> Result<(), String> {
+        write_config(&self.data_dir, &next)?;
+        self.config = next;
+        Ok(())
+    }
+    pub fn patch(&mut self, v: &Value) -> Result<Value, String> {
+        let mut next = self.config.clone();
+        let prefs = &mut next.preferences;
+        if !prefs.is_object() {
+            *prefs = serde_json::json!({});
+        }
+        if let Some(settings) = v["settings"].as_object() {
+            if !prefs["settings"].is_object() {
+                prefs["settings"] = serde_json::json!({});
+            }
+            for (k, x) in settings {
+                if k.len() > 64 || matches!(k.as_str(), "__proto__" | "constructor" | "prototype") {
+                    return Err("设置名称不合法".into());
+                }
+                prefs["settings"][k] = x.clone();
+            }
+        }
+        if v["notifications"].is_boolean() {
+            prefs["notifications"] = v["notifications"].clone();
+        }
+        if let Some(ids) = v["accountOrder"].as_array() {
+            prefs["accountOrder"] = Value::Array(
+                ids.iter()
+                    .filter(|i| i.is_string())
+                    .take(200)
+                    .cloned()
+                    .collect(),
+            );
+        }
+        self.commit(next)?;
+        Ok(self.preferences())
+    }
+    pub fn credentials(&self, id: &str) -> Result<(PublicAccount, String), String> {
+        let row = self
+            .config
+            .accounts
+            .iter()
+            .find(|x| x.id == id)
+            .ok_or("账户不存在。")?;
+        let a = self
+            .list_public_accounts()
+            .into_iter()
+            .find(|x| x.id == id)
+            .ok_or("账户不存在。")?;
+        Ok((a, self.decrypt_secret(&row.secret)?))
+    }
+    pub fn save_account(
+        &mut self,
+        a: &PublicAccount,
+        secret: &str,
+        new: bool,
+    ) -> Result<(), String> {
+        let mut next = self.config.clone();
+        let mut iv = [0; 12];
+        getrandom::fill(&mut iv).map_err(|_| "无法加密凭据")?;
+        let cipher = Aes256Gcm::new_from_slice(&self.key).map_err(|_| "无法加密凭据")?;
+        let sealed = cipher
+            .encrypt(Nonce::from_slice(&iv), secret.as_bytes())
+            .map_err(|_| "无法加密凭据")?;
+        let (data, tag) = sealed.split_at(sealed.len() - 16);
+        let mut v = serde_json::to_value(a).map_err(|_| "账号格式错误")?;
+        v["secret"] = Value::String(format!(
+            "v1:{}:{}:{}",
+            BASE64.encode(iv),
+            BASE64.encode(tag),
+            BASE64.encode(data)
+        ));
+        let row = serde_json::from_value(v).map_err(|_| "账号格式错误")?;
+        if new {
+            next.accounts.push(row)
+        } else {
+            *next
+                .accounts
+                .iter_mut()
+                .find(|x| x.id == a.id)
+                .ok_or("账户不存在。")? = row;
+        }
+        self.commit(next)
+    }
+    pub fn delete(&mut self, id: &str) -> Result<(), String> {
+        let mut next = self.config.clone();
+        next.accounts.retain(|x| x.id != id);
+        if next.accounts.len() == self.config.accounts.len() {
+            return Err("账户不存在。".into());
+        }
+        self.commit(next)
     }
 }

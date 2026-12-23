@@ -1,8 +1,8 @@
 {
   "bundle": {
-    "targets": ["app", "dmg"],
-    "resources": {
-      "resources/mailite-server": "mailite-server"
-    }
+    "targets": [
+      "app",
+      "dmg"
+    ]
   }
 }

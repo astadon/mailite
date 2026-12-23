@@ -4,11 +4,11 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { defaults, quietNow, validateSettings } from '../public/preferences.js';
-import { ConfigStore } from '../src/config.js';
-import { networkFor } from '../src/mail/network.js';
+import { ConfigStore } from '../test-support/config.js';
+import { networkFor } from '../test-support/mail/network.js';
 import { createReaderCache } from '../public/loading.js';
 import { createMailboxCache } from '../public/mailbox-cache.js';
-import { MailService } from '../src/mail/service.js';
+import { MailService } from '../test-support/mail/service.js';
 
 test('设置按字段合并，拒绝非法值与快捷键冲突，重置保留账号和凭据', t => {
   const dataDir = mkdtempSync(join(tmpdir(),'mailite-test-'));
@@ -85,8 +85,8 @@ test('关闭正文缓存不会留下内容，列表缓存按设置过期',async(
 
 test('本地代理能接收到 IMAP 和 SMTP 的 HTTP CONNECT 与 SOCKS5 握手', async t => {
   const { createServer } = await import('node:net');
-  const { verifyImapConnection } = await import('../src/mail/imap.js');
-  const { verifySmtpConnection } = await import('../src/mail/smtp.js');
+  const { verifyImapConnection } = await import('../test-support/mail/imap.js');
+  const { verifySmtpConnection } = await import('../test-support/mail/smtp.js');
   const seen = [];
   const server = createServer(socket => {
     socket.on('error', () => {});

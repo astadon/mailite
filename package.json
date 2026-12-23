@@ -1,6 +1,6 @@
 {
   "name": "mailite",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "轻邮 Mailite —— 跨平台轻量邮箱管理工具",
   "private": true,
   "type": "module",
@@ -16,15 +16,13 @@
     "desktop:build": "node scripts/build-desktop.mjs",
     "test:ui": "node scripts/check-ui.mjs && node scripts/check-list.mjs && node scripts/check-live.mjs && node scripts/check-cache.mjs && node scripts/check-performance.mjs && node scripts/check-reader.mjs && node scripts/check-compose.mjs && node scripts/check-search.mjs && node scripts/check-links.mjs && node scripts/check-settings.mjs && node scripts/check-updates.mjs && node scripts/check-notifications.mjs"
   },
-  "dependencies": {
+  "devDependencies": {
+    "playwright-core": "^1.63.0",
     "imapflow": "^2.12.4",
     "mailparser": "^3.15.5",
     "nodemailer": "^10.6.7",
     "sanitize-html": "^2.17.5",
     "socks": "2.8.11"
-  },
-  "devDependencies": {
-    "playwright-core": "^1.63.0"
   },
   "license": "MIT",
   "optionalDependencies": {

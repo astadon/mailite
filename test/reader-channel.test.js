@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ImapFlow } from 'imapflow';
-import { fetchImapMessage, listImapFolders } from '../src/mail/imap.js';
+import { fetchImapMessage, listImapFolders } from '../test-support/mail/imap.js';
 
 function setup(t, id) {
   const account = { id, email: 'reader@example.org', imap: { host: 'imap.example.org', port: 993, secure: true } };
@@ -105,7 +105,7 @@ test('快速切信接管在途握手，旧请求不会读取正文', async t => 
 
 test('预取只读取正文和引用图片，普通附件点击后单独下载，旧代次禁止写入', async t => {
   const { account, store } = setup(t, 'parts');
-  const { downloadImapAttachment, updateImapFlags } = await import('../src/mail/imap.js');
+  const { downloadImapAttachment, updateImapFlags } = await import('../test-support/mail/imap.js');
   const proto = ImapFlow.prototype;
   const calls = [];
   proto.fetchOne.mock.mockImplementation(async () => ({

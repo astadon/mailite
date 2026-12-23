@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { once, EventEmitter } from 'node:events';
 import net from 'node:net';
 import { test } from 'node:test';
-import { watchImapInbox } from '../src/mail/imap.js';
-import { createInboxHub } from '../src/mail/inbox-watch.js';
+import { watchImapInbox } from '../test-support/mail/imap.js';
+import { createInboxHub } from '../test-support/mail/inbox-watch.js';
 import { mergeInboxHead } from '../public/pagination.js';
 
 test('真实 ImapFlow 在只读收件箱进入 IDLE，忽略数量减少，取消后关闭连接', { timeout: 6000 }, async t => {

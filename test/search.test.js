@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { fetchListPage } from '../src/mail/imap.js';
-import { searchWindow } from '../src/mail/search.js';
+import { fetchListPage } from '../test-support/mail/imap.js';
+import { searchWindow } from '../test-support/mail/search.js';
 
 const page = { page: 1, pageSize: 2, headerPage: {} };
 function mailbox(ids) {

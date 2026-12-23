@@ -4,9 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 
-import { createServer } from '../src/server.js';
-import { MailService } from '../src/mail/service.js';
-import { normalizeOutgoingAttachments } from '../src/mail/smtp.js';
+import { createServer } from '../test-support/server.js';
+import { MailService } from '../test-support/mail/service.js';
+import { normalizeOutgoingAttachments } from '../test-support/mail/smtp.js';
 import {
   buildSearchQuery,
   calculatePageRange,
@@ -17,12 +17,12 @@ import {
   inlineCidImages,
   isTrashFolder,
   makeSnippet,
-} from '../src/mail/imap.js';
+} from '../test-support/mail/imap.js';
 import {
   buildContentDisposition,
   sanitizeAttachmentFilename,
   sanitizeMailHtml,
-} from '../src/security.js';
+} from '../test-support/security.js';
 
 const accountBody = {
   label: '工作 QQ',

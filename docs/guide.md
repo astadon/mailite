@@ -5,7 +5,7 @@
 ## 环境要求
 
 - Node.js **>= 20**（项目使用 ESM 与内置 `node:test`）。
-- npm（随 Node.js 一起安装）。
+- npm（随 Node.js 一起安装）、稳定版 Rust 和 Tauri 2 的系统依赖。
 - 可访问对应邮箱服务商 IMAP/SMTP 端口的网络。
 
 ## 快速开始
@@ -209,7 +209,7 @@ npm start -- --data-dir /tmp/mailite-data
 - **附件预览范围**：仅支持 1MB 以内的常见图片（PNG/JPEG/GIF/WebP/BMP）与纯文本类附件；PDF、Office 文档等需下载后查看。
 - **阅读缓存**　内存最多保留 50 封正文，估算容量上限为 16 MiB，默认 15 分钟，超过 512 Ki 个字符时跳过。空闲时预读收件箱前 3 封，鼠标悬停 300 毫秒或打开邮件后可预读目标邮件或相邻邮件。预读不标已读，不请求远程图片。
 - **临时缓存远程图片**　在「阅读与操作」中设置。开启自动加载远程图片和正文缓存后，可在内存中复用最多 3 封已加载图片的邮件，估算容量上限为 24 MiB，5 分钟后释放。单次允许显示图片不会启用此缓存。
-- **本地缓存**　邮件列表按封加密存储，旧版列表在首次读取时自动迁移。默认加密数据上限 500 MB，超出时优先淘汰最久未使用的记录。每个账号最多保留 1,000 条列表记录和 200 条正文记录。可离线打开已缓存的普通列表和正文。搜索、下载附件、发送和修改状态需要联网。关闭正文缓存会同时清除本地正文。Node 环境缺少可选 SQLite 驱动时仅使用内存缓存。
+- **本地缓存**　邮件列表按封加密存储，旧版列表在首次读取时自动迁移。默认加密数据上限 500 MB，超出时优先淘汰最久未使用的记录。每个账号最多保留 1,000 条列表记录和 200 条正文记录。可离线打开已缓存的普通列表和正文。搜索、下载附件、发送和修改状态需要联网。关闭正文缓存会同时清除本地正文。
 - **附件与正文**　常见多段邮件优先读取正文和引用的内嵌图。打开附件时再下载对应部分。复杂结构或服务器不支持分段时，可能需要获取完整邮件。
 
 ## 测试
@@ -224,12 +224,11 @@ npm test
 
 ## 桌面端（macOS）
 
-已可打包为原生桌面应用：Tauri 2 提供系统窗口，应用启动时会在随机空闲端口拉起随包分发的本地服务端（由 Bun 编译的单文件可执行程序），界面与数据目录和浏览器版本完全共用。
+Tauri 2 提供系统窗口。邮件服务在 Rust 主进程中运行，仅监听本机回环地址。桌面和浏览器共用数据目录，请勿同时运行两个实例。
 
 ### 构建要求
 
 - Rust 工具链（`cargo`）与 Tauri CLI（`cargo tauri`）。
-- Bun（用于把 Node 服务端编译成独立二进制）。
 
 ### 打包
 
@@ -240,14 +239,14 @@ npm run desktop:build
 产物：
 
 - `src-tauri/target/release/bundle/macos/Mailite.app`
-- `src-tauri/target/release/bundle/dmg/Mailite_0.2.4_aarch64.dmg`
+- `src-tauri/target/release/bundle/dmg/Mailite_0.4.0_aarch64.dmg`
 
 应用行为：
 
 - 自动选择空闲的本机端口启动服务，不占用 3789，也不要求用户另外安装 Node。
 - 复用 `~/Library/Application Support/mailite` 中的账户与设置，与 `npm start` 共用同一份数据。
 - 邮件里的外部链接改用系统默认浏览器打开；关闭窗口即退出应用并停止本地服务。
-- 开发模式使用项目中的 Node 源码，修改前端后刷新窗口即可：
+- 开发模式也使用 Rust 服务，修改前端后可刷新窗口。
 
 ```bash
 npm run tauri:dev
@@ -266,16 +265,12 @@ npm run tauri:dev
 | 路径 | 说明 |
 | --- | --- |
 | `src/cli.js` | 启动参数解析、打开浏览器、优雅退出。 |
-| `src/server.js` | HTTP 服务、路由、静态资源与安全响应头。 |
-| `src/config.js` | 跨平台数据目录、AES-256-GCM 加解密、账户存储与脱敏。 |
-| `src/security.js` | CSRF、Origin 校验、HTML 消毒、附件文件名与响应头安全。 |
-| `src/providers.js` | QQ / Gmail 预设与账户参数校验。 |
-| `src/mail/service.js` | 邮件业务门面：账户解密、参数校验、中文错误映射。 |
-| `src/mail/imap.js` | IMAP 文件夹、列表、详情、标志位、删除与附件下载。 |
-| `src/mail/search.js` | 高级搜索参数校验与日期范围转换。 |
-| `src/mail/smtp.js` | SMTP 纯文本发信与附件校验。 |
+| `src-tauri/src/native/` | HTTP、缓存、IMAP、SMTP、MIME、实时监听和通知。 |
+| `src-tauri/src/config.rs` | 配置、密钥和账号管理。 |
+| `src-tauri/src/native_mail.rs` | 邮箱服务商预设。 |
+| `test-support/` | 兼容性对照和 UI 模拟测试，不参与应用构建。 |
 | `public/` | 三栏界面、样式与浏览器端 API 封装（原生 HTML/CSS/ES Modules）。 |
-| `src-tauri/` | Tauri 2 桌面端工程（Rust 后端迁移中）。 |
+| `src-tauri/` | Tauri 2 桌面端工程。 |
 | `test/` | 启动参数、配置加密、服务商、HTTP API 与安全相关测试。 |
 
 ## 提交前隐私检查

@@ -1,12 +1,16 @@
+mod native;
+use native::Gateway;
 mod config;
+#[allow(dead_code)]
+mod native_mail;
 mod updates;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 #[cfg(debug_assertions)]
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tauri::{Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
@@ -14,19 +18,19 @@ use tauri::{Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
 use config::{ConfigStore, PublicAccount};
 
 struct AppState {
-    store: Mutex<ConfigStore>,
+    store: Arc<Mutex<ConfigStore>>,
 }
 
-/// 桌面端启动的本地 Node 服务进程，退出应用时一并结束。
 struct ServerState {
     port: u16,
-    child: Mutex<Option<Child>>,
+    _gateway: Gateway,
 }
-
 #[tauri::command]
 fn set_unread_badge(window: tauri::WebviewWindow, count: i64) -> Result<(), String> {
     #[cfg(target_os = "macos")]
-    window.set_badge_count((count > 0).then_some(count)).map_err(|e| e.to_string())?;
+    window
+        .set_badge_count((count > 0).then_some(count))
+        .map_err(|e| e.to_string())?;
     #[cfg(not(target_os = "macos"))]
     let _ = (window, count);
     Ok(())
@@ -83,63 +87,6 @@ fn wait_until_ready(port: u16) -> bool {
     false
 }
 
-/// 开发模式使用项目里的 Node 源码，正式打包使用随应用分发的独立服务端。
-fn spawn_server(app: &tauri::AppHandle, port: u16) -> Result<Child, String> {
-    let mut command;
-
-    #[cfg(debug_assertions)]
-    {
-        let _ = app;
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let root = manifest_dir
-            .parent()
-            .ok_or_else(|| "无法定位项目目录。".to_string())?;
-        let node = std::env::var("MAILITE_NODE").unwrap_or_else(|_| "node".to_string());
-        command = Command::new(node);
-        command
-            .arg(root.join("src").join("cli.js"))
-            .arg("--public-dir")
-            .arg(root.join("public"));
-    }
-
-    #[cfg(not(debug_assertions))]
-    {
-        #[cfg(unix)]
-        use std::fs;
-
-        let resource_dir = app
-            .path()
-            .resource_dir()
-            .map_err(|error| format!("无法定位应用资源目录：{error}"))?;
-        let server = resource_dir.join(format!("mailite-server{}", std::env::consts::EXE_SUFFIX));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Ok(metadata) = fs::metadata(&server) {
-                let mut permissions = metadata.permissions();
-                permissions.set_mode(0o755);
-                let _ = fs::set_permissions(&server, permissions);
-            }
-        }
-        command = Command::new(&server);
-        command.arg("--public-dir").arg(resource_dir.join("public"));
-    }
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
-    command
-        .arg("--no-open")
-        .arg("--port")
-        .arg(port.to_string())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("启动本地服务失败：{error}"))
-}
-
 fn external_allowed(url: &tauri::Url) -> bool {
     match url.scheme() {
         "http" | "https" => {
@@ -190,7 +137,7 @@ fn create_main_window(app: &tauri::AppHandle, port: u16) -> Result<(), String> {
     let navigation_app = app.clone();
     let popup_app = app.clone();
     WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
-        .title("轻邮 Mailite")
+        .title("轻邮 Mailite · Rust")
         .inner_size(1280.0, 820.0)
         .min_inner_size(960.0, 640.0)
         // 让 WebView 将文件拖放交给页面处理，写信窗口才能收到原始文件。
@@ -212,22 +159,32 @@ fn create_main_window(app: &tauri::AppHandle, port: u16) -> Result<(), String> {
     Ok(())
 }
 
-fn stop_server(state: &ServerState) {
-    if let Ok(mut guard) = state.child.lock() {
-        if let Some(mut child) = guard.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(debug_assertions)]
+    if std::env::args().nth(1).as_deref() == Some("--serve") {
+        let mut args = std::env::args().skip(2);
+        let requested: u16 = args.next().unwrap().parse().expect("端口无效");
+        let public = PathBuf::from(args.next().expect("缺少前端资源路径"));
+        let store = Arc::new(Mutex::new(ConfigStore::open(None).expect("配置初始化失败")));
+        let port = if TcpListener::bind(("127.0.0.1", requested)).is_ok() {
+            requested
+        } else {
+            pick_port()
+        };
+        let _gateway = native::start(port, public, store).expect("启动 Rust 服务失败");
+        assert!(wait_until_ready(port));
+        println!("轻邮 Mailite 已启动：http://127.0.0.1:{port}");
+        loop {
+            std::thread::park();
+        }
+    }
+
     let store = ConfigStore::open(None).expect("初始化配置失败");
 
     let app = tauri::Builder::default()
         .manage(AppState {
-            store: Mutex::new(store),
+            store: Arc::new(Mutex::new(store)),
         })
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(updates::Updates::default())
@@ -248,40 +205,28 @@ pub fn run() {
                 "local": false,
                 "remote": { "urls": [format!("http://127.0.0.1:{port}/")] },
                 "permissions": ["mailite-desktop"]
-            }).to_string();
+            })
+            .to_string();
             app.add_capability(capability.as_str())?;
-            let child = spawn_server(app.handle(), port)
-                .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
-
+            #[cfg(debug_assertions)]
+            let public = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../public");
+            #[cfg(not(debug_assertions))]
+            let public = app.path().resource_dir()?.join("public");
+            let gateway = native::start(port, public, app.state::<AppState>().store.clone())?;
             if !wait_until_ready(port) {
-                let mut child = child;
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("本地服务启动超时，请重新打开应用。".into());
+                return Err("本地服务启动超时。".into());
             }
-
             app.manage(ServerState {
                 port,
-                child: Mutex::new(Some(child)),
+                _gateway: gateway,
             });
-
-            if let Err(error) = create_main_window(app.handle(), port) {
-                if let Some(state) = app.try_state::<ServerState>() {
-                    stop_server(&state);
-                }
-                return Err(error.into());
-            }
+            create_main_window(app.handle(), port)?;
             Ok(())
         })
         .build(tauri::generate_context!())
         .expect("启动轻邮桌面端失败");
 
     app.run(|app_handle, event| match event {
-        RunEvent::Exit => {
-            if let Some(state) = app_handle.try_state::<ServerState>() {
-                stop_server(&state);
-            }
-        }
         #[cfg(target_os = "macos")]
         RunEvent::Reopen {
             has_visible_windows,

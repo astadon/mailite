@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { connectImap } from '../src/mail/imap-connect.js';
-import { createImapClient } from '../src/mail/imap.js';
+import { connectImap } from '../test-support/mail/imap-connect.js';
+import { createImapClient } from '../test-support/mail/imap.js';
 
 const gmail = { host: 'imap.gmail.com', port: 993, secure: true, timeoutMs: 20000 };
 const ipv4 = [{ address: '192.0.2.1', family: 4 }, { address: '192.0.2.2', family: 4 }];
@@ -101,7 +101,7 @@ test('其他服务器使用原域名，Gmail DNS 卡住也受连接时限约束'
 
 test('后台轮询取消后，切入同一账户的前台请求仍可使用正在握手的连接', async t => {
   const { ImapFlow } = await import('imapflow');
-  const { listImapFolders } = await import('../src/mail/imap.js');
+  const { listImapFolders } = await import('../test-support/mail/imap.js');
   const account = { id: 'shared', email: 'test@example.com', imap: { ...gmail, host: 'imap.example.com' } };
   let connected;
   const handshake = new Promise(resolve => { connected = resolve; });

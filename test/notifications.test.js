@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { sanitizeNotification, sendNativeNotification } from '../src/notifications.js';
+import { sanitizeNotification, sendNativeNotification } from '../test-support/notifications.js';
 
 function makeExec() {
   const calls = [];

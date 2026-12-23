@@ -1,9 +1,16 @@
 [package]
 name = "mailite"
-version = "0.3.0"
+version = "0.4.0"
 description = "轻邮 Mailite 桌面端"
 edition = "2021"
 rust-version = "1.77.2"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
 
 [lib]
 name = "mailite_lib"
@@ -19,10 +26,26 @@ serde_json = "1"
 aes-gcm = "0.10"
 base64 = "0.22"
 getrandom = "0.3"
+native-tls = "0.2"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "multipart"] }
+mail-parser = { version = "0.11.1" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+sha2 = { version = "0.10" }
+subtle = { version = "2" }
+
 tauri-plugin-updater = { version = "2.14.1", default-features = false, features = ["native-tls", "zip", "system-proxy"] }
 semver = "1"
-tokio = { version = "1", features = ["macros", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "sync", "time", "rt-multi-thread", "net"] }
 reqwest = { version = "0.13", default-features = false, features = ["socks", "native-tls", "system-proxy"] }
+imap = { version = "3.0.0-alpha.15", default-features = false, features= ["native-tls"] }
 
+lettre = {version="0.11", default-features=false, features= ["builder"] }
+chrono="0.4"
+tokio-stream="0.1"
+percent-encoding="2"
+tempfile="3"
+ammonia="4"
+regex="1"
+imap-proto="0.16"
 [dev-dependencies]
 minisign-verify = "0.3"

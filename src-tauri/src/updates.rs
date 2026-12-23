@@ -1,4 +1,3 @@
-use crate::{stop_server, ServerState};
 use reqwest::{Client, Url};
 use semver::Version;
 use serde_json::{json, Value};
@@ -144,7 +143,6 @@ pub async fn check_update(
         .updater_builder()
         .target(platform)
         .on_before_exit(move || {
-            stop_server(&handle.state::<ServerState>());
             handle.cleanup_before_exit();
         })
         .build()
@@ -329,19 +327,10 @@ pub async fn install_update(
     let path = package(&app)?;
     let bytes = verified(offer, &path)?;
     if offer.update.install(bytes).is_err() {
-        #[cfg(windows)]
-        {
-            let server = app.state::<ServerState>();
-            let mut child = server.child.lock().unwrap();
-            if child.is_none() {
-                *child = crate::spawn_server(&app, server.port).ok();
-                crate::wait_until_ready(server.port);
-            }
-        }
         return Err("install");
     }
     let _ = fs::remove_file(path);
-    stop_server(&app.state::<ServerState>());
+
     app.restart()
 }
 

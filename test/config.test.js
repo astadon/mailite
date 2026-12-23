@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 
-import { ConfigStore, resolveDataDir, toPublicAccount } from '../src/config.js';
+import { ConfigStore, resolveDataDir, toPublicAccount } from '../test-support/config.js';
 
 function makeStore(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mailite-config-'));

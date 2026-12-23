@@ -14,7 +14,7 @@
 
 <p align="center">
   <strong><a href="https://github.com/astadon/mailite/releases/latest/download/Mailite_x64-setup.exe">下载 Windows 版 · x64</a></strong>
-  &nbsp; · &nbsp; <strong><a href="https://github.com/astadon/mailite/releases/download/v0.3.0/Mailite_0.3.0_aarch64.dmg">下载 macOS 版 · Apple Silicon</a></strong>
+  &nbsp; · &nbsp; <strong><a href="https://github.com/astadon/mailite/releases/download/v0.4.0/Mailite_0.4.0_aarch64.dmg">下载 macOS 版 · Apple Silicon</a></strong>
   &nbsp; · &nbsp; <a href="https://github.com/astadon/mailite/releases">版本记录</a>
   &nbsp; · &nbsp; <a href="docs/guide.md">使用与开发指南</a>
   &nbsp; · &nbsp; <a href="LICENSE">MIT License</a>
@@ -35,7 +35,7 @@
 ### macOS 桌面版
 
 1. 从 [GitHub Releases](https://github.com/astadon/mailite/releases/latest) 下载 DMG 和同名的 `.sha256` 校验文件。当前安装包适用于 Apple Silicon，无需安装 Node.js。
-2. 在下载目录运行 `shasum -a 256 -c Mailite_0.3.0_aarch64.dmg.sha256`，确认结果为 `OK`。
+2. 在下载目录运行 `shasum -a 256 -c Mailite_0.4.0_aarch64.dmg.sha256`，确认结果为 `OK`。
 3. 打开 DMG，将 Mailite 拖入「应用程序」。
 
 > 当前版本使用本地临时签名，未经 Apple 公证。macOS 可能阻止首次打开。请核对来源和校验值，或选择从源码运行。
@@ -52,7 +52,7 @@
 
 ### 从源码运行
 
-适用于 macOS 和 Windows，Linux 也可尝试。请先安装 Git 和较新的 Node.js 22 或 24 LTS。
+适用于 macOS 和 Windows，Linux 也可尝试。请先安装 Git、稳定版 Rust、Tauri 2 系统依赖和 Node.js 22 或 24 LTS。
 
 ```bash
 git clone https://github.com/astadon/mailite.git mailite
@@ -101,7 +101,7 @@ npm start
 ```bash
 npm test              # 离线单元测试与 API 测试
 npm run test:ui       # 使用本机 Chrome 和模拟邮箱运行界面回归
-npm run desktop:build # 按当前平台打包，需 Rust、Tauri CLI 2 和 Bun
+npm run desktop:build # 按当前平台打包，需 Rust、Tauri CLI 2
 npm run desktop:windows # Windows x64 安装包（NSIS）
 ```
 

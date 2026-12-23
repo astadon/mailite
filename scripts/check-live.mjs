@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createServer } from '../src/server.js';
+import { createServer } from '../test-support/server.js';
 import { launchUiBrowser } from './ui-browser.mjs';
 
 const dataDir = await mkdtemp(join(tmpdir(), 'mailite-live-'));

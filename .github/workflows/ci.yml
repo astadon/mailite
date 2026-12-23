@@ -64,11 +64,7 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.3.14
       - run: npm ci
-      - run: node scripts/build-desktop.mjs --server-only
       - name: Run Tauri library tests
         run: cargo test --manifest-path src-tauri/Cargo.toml
 

@@ -5,8 +5,8 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { launchUiBrowser } from './ui-browser.mjs';
-import { createServer } from '../src/server.js';
-import { normalizeOutgoingAttachments } from '../src/mail/smtp.js';
+import { createServer } from '../test-support/server.js';
+import { normalizeOutgoingAttachments } from '../test-support/mail/smtp.js';
 
 const dir = await mkdtemp(path.join(tmpdir(), 'mailite-compose-'));
 const sent = [];

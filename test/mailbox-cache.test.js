@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createMailboxCache } from '../public/mailbox-cache.js';
-import { fetchFirstPage } from '../src/mail/imap.js';
+import { fetchFirstPage } from '../test-support/mail/imap.js';
 
 test('首次加载只取邮件头，已有 UID 只更新标志，新增 UID 单独补邮件头', async () => {
   const calls = [];

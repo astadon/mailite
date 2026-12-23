@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { getProviderPreset, isValidEmail, normalizeAccountInput, normalizeAccountUpdate } from '../src/providers.js';
+import { getProviderPreset, isValidEmail, normalizeAccountInput, normalizeAccountUpdate } from '../test-support/providers.js';
 
 test('QQ 预设使用 SSL 端口', () => {
   const preset = getProviderPreset('qq');

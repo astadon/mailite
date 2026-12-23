@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 
-import { createServer } from '../src/server.js';
+import { createServer } from '../test-support/server.js';
 
 function createFakeMailService() {
   const calls = [];

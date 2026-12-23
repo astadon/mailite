@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ConfigStore } from '../src/config.js';
-import { openMailCache } from '../src/mail/cache.js';
-import { createScheduler } from '../src/mail/scheduler.js';
+import { ConfigStore } from '../test-support/config.js';
+import { openMailCache } from '../test-support/mail/cache.js';
+import { createScheduler } from '../test-support/mail/scheduler.js';
 
 test('重启后读取加密缓存，隔离账号、图片权限、文件夹代次并限制容量', t => {
   const dataDir = mkdtempSync(join(tmpdir(), 'mailite-cache-'));

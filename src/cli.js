@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { createServer } from './server.js';
+import { createInterface } from 'node:readline';
 
 const DEFAULT_PORT = 3789;
 
@@ -92,29 +92,23 @@ async function main() {
     return;
   }
 
-  const instance = await createServer({
-    port: options.port,
-    dataDir: options.dataDir,
-    publicDir: options.publicDir,
+  const root = fileURLToPath(new URL('../', import.meta.url));
+  const args = ['run', '--locked', '--manifest-path', path.join(root, 'src-tauri/Cargo.toml'),
+    '--', '--serve', String(options.port), path.resolve(options.publicDir || path.join(root,'public'))];
+  const env = { ...process.env };
+  if (options.dataDir) env.MAILITE_DATA_DIR = path.resolve(options.dataDir);
+  const child = spawn('cargo', args, { env, stdio: ['ignore','pipe','inherit'] });
+  const lines = createInterface({ input: child.stdout });
+  lines.on('line', line => {
+    console.log(line);
+    const url = line.match(/^轻邮 Mailite 已启动：(http:\/\/127\.0\.0\.1:\d+\/?)$/)?.[1];
+    if (url && options.openBrowser) openBrowser(url);
   });
-  console.log(`轻邮 Mailite 已启动：${instance.url}`);
-
-  if (options.openBrowser) openBrowser(instance.url);
-
-  let closing = false;
-  const shutdown = async (signal) => {
-    if (closing) return;
-    closing = true;
-    console.log(`\n收到 ${signal}，正在关闭服务…`);
-    try {
-      await instance.close();
-    } finally {
-      process.exit(0);
-    }
-  };
-
-  process.on('SIGINT', () => shutdown('SIGINT'));
-  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  for (const signal of ['SIGINT','SIGTERM']) process.once(signal, () => child.kill(signal));
+  await new Promise((resolve,reject) => {
+    child.once('error', reject);
+    child.once('exit', code => { process.exitCode = code ?? 0; resolve(); });
+  });
 }
 
 const isMain = import.meta.main ?? (() => {

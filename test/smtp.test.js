@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { shouldRetrySmtpWithIPv4 } from '../src/mail/smtp.js';
+import { shouldRetrySmtpWithIPv4 } from '../test-support/mail/smtp.js';
 
 test('SMTP 连接阶段的 TLS 重置会触发 IPv4 回退', () => {
   assert.equal(
