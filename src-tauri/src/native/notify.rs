@@ -40,22 +40,53 @@ pub fn send(v: Value) -> Option<Value> {
     })
 }
 
+const WINDOWS_TOAST_SCRIPT: &str = concat!(
+    "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null;",
+    "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null;",
+    "$t = [System.Security.SecurityElement]::Escape($env:MAILITE_NOTIFY_TITLE);",
+    "$b = [System.Security.SecurityElement]::Escape($env:MAILITE_NOTIFY_BODY);",
+    "$xml = New-Object Windows.Data.Xml.Dom.XmlDocument;",
+    "$xml.LoadXml(\"<toast><visual><binding template='ToastText02'><text id='1'>$t</text><text id='2'>$b</text></binding></visual></toast>\");",
+    "$toast = [Windows.UI.Notifications.ToastNotification]::new($xml);",
+    "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Mailite').Show($toast)"
+);
+
 fn send_with(v: Value, os: &str, run: impl FnOnce(&mut Command) -> bool) -> Option<Value> {
     let (title, body) = clean(&v)?;
     let mut cmd = match os {
         "macos" => {
             let mut c = Command::new("/usr/bin/osascript");
-            c.args(["-e","on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run","--"]);
+            c.args([
+                "-e",
+                "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run",
+                "--",
+                &title,
+                &body,
+            ]);
             c
         }
         "linux" => {
             let mut c = Command::new("notify-send");
-            c.arg("--");
+            c.args(["--", &title, &body]);
+            c
+        }
+        "windows" => {
+            let mut c = Command::new("powershell.exe");
+            c.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                WINDOWS_TOAST_SCRIPT,
+            ])
+            .env("MAILITE_NOTIFY_TITLE", &title)
+            .env("MAILITE_NOTIFY_BODY", &body);
             c
         }
         _ => return Some(json!({"sent":false,"reason":"unsupported"})),
     };
-    Some(if run(cmd.args([title, body])) {
+    Some(if run(&mut cmd) {
         json!({"sent":true})
     } else {
         json!({"sent":false,"reason":"failed"})
@@ -90,8 +121,20 @@ fn notification_delivery() {
         .unwrap();
         assert_eq!(result["sent"], success);
     }
+    let win = send_with(data.clone(), "windows", |cmd| {
+        assert_eq!(cmd.get_program(), "powershell.exe");
+        let envs: std::collections::HashMap<_, _> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?, v?.to_str()?)))
+            .collect();
+        assert_eq!(envs.get("MAILITE_NOTIFY_TITLE"), Some(&"-test"));
+        assert_eq!(envs.get("MAILITE_NOTIFY_BODY"), Some(&"Quoted 'text' 😄"));
+        true
+    })
+    .unwrap();
+    assert_eq!(win["sent"], true);
     assert_eq!(
-        send_with(data, "windows", |_| unreachable!()).unwrap()["reason"],
+        send_with(data, "freebsd", |_| unreachable!()).unwrap()["reason"],
         "unsupported"
     );
 }

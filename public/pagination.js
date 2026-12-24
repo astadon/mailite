@@ -16,14 +16,16 @@ export function mergePage(previous, received, data, requestedPage, defaultSize) 
 }
 
 // 手动刷新多页时先在内存中拼好结果，任一页失败都不替换当前列表。
-export async function refreshLoadedPages(first, previous, boundary, fetchHeaders, oldest = false) {
+const MAX_REFRESH_PAGES = 5;
+
+export async function refreshLoadedPages(first, previous, boundary, fetchHeaders, oldest = false, maxPages = MAX_REFRESH_PAGES) {
   if (!boundary || first.validity !== boundary.validity || !first.nextBeforeUid || !first.hasMore) return first;
   const old = new Map(previous.map(row => [row.uid, row]));
   const rows = new Map(first.messages.map(row => [row.uid, row]));
   let current = first;
   let page = 1;
   // 新邮件可能将原来的末行推到下一页。以原 UID 边界为准，不按显示日期推断位置。
-  while (current.hasMore && (oldest ? current.nextBeforeUid < boundary.beforeUid : current.nextBeforeUid > boundary.beforeUid)) {
+  while (page < maxPages && current.hasMore && (oldest ? current.nextBeforeUid < boundary.beforeUid : current.nextBeforeUid > boundary.beforeUid)) {
     const beforeUid = current.nextBeforeUid;
     const next = await fetchHeaders(++page, { beforeUid, validity: first.validity });
     if (next.validity !== first.validity) {

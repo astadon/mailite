@@ -7,14 +7,17 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value as V};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    cell::RefCell,
+    collections::{BTreeSet, HashMap},
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
-const SCHEMA: &str = "PRAGMA auto_vacuum=FULL; PRAGMA busy_timeout=500;
+const SCHEMA: &str = "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA auto_vacuum=INCREMENTAL; PRAGMA busy_timeout=2000;
     CREATE TABLE IF NOT EXISTS entries(account TEXT,folder TEXT,kind TEXT,slot TEXT,touched INTEGER,weight INTEGER,items INTEGER,payload TEXT,PRIMARY KEY(account,folder,kind,slot));
-    CREATE INDEX IF NOT EXISTS by_age ON entries(touched);";
+    CREATE INDEX IF NOT EXISTS by_age ON entries(touched);
+    CREATE INDEX IF NOT EXISTS by_account_kind_age ON entries(account, kind, touched);";
+const TOUCH_INTERVAL_MS: i64 = 60_000;
 const MB: u64 = 1024 * 1024;
 fn digest(v: V) -> String {
     format!("{:x}", Sha256::digest(v.to_string()))
@@ -36,6 +39,7 @@ pub struct Cache {
     db: Connection,
     key: [u8; 32],
     limit: u64,
+    touched_at: RefCell<HashMap<String, i64>>,
 }
 impl Cache {
     pub fn open(dir: &Path) -> Result<Self> {
@@ -50,7 +54,12 @@ impl Cache {
             std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))?;
         }
         db.execute_batch(SCHEMA)?;
-        Ok(Self { db, key, limit: 0 })
+        Ok(Self {
+            db,
+            key,
+            limit: 0,
+            touched_at: RefCell::new(HashMap::new()),
+        })
     }
     fn bytes(&self) -> Result<u64> {
         Ok(self
@@ -107,10 +116,23 @@ impl Cache {
             return Ok(V::Null);
         }
         if k != "header" {
-            self.db.execute(
-                "UPDATE entries SET touched=? WHERE account=? AND folder=? AND kind=? AND slot=?",
-                params![now(), id, f, k, s],
-            )?;
+            let ts = now();
+            let cache_key = format!("{id}\0{f}\0{k}\0{s}");
+            let mut map = self.touched_at.borrow_mut();
+            let should_touch = map
+                .get(&cache_key)
+                .map_or(true, |&prev| ts.saturating_sub(prev) >= TOUCH_INTERVAL_MS);
+            if should_touch {
+                if map.len() > 1024 {
+                    map.clear();
+                }
+                map.insert(cache_key, ts);
+                drop(map);
+                self.db.execute(
+                    "UPDATE entries SET touched=? WHERE account=? AND folder=? AND kind=? AND slot=?",
+                    params![ts, id, f, k, s],
+                )?;
+            }
         }
         Ok(rec["data"].take())
     }
@@ -296,20 +318,27 @@ impl Cache {
         let id = args[0].as_str().unwrap_or_default();
         let f = digest(json!(args[1].as_str().unwrap_or_default()));
         let mut out = V::Null;
+        let mut vacuum = false;
         match op {
             "resize" => {
                 self.limit = args[0].as_u64().ok_or("limit")?.min(1024) * MB;
                 if self.limit == 0 {
                     self.db.execute("DELETE FROM entries", [])?;
+                    self.touched_at.borrow_mut().clear();
+                    vacuum = true;
                 }
             }
             "clear" => {
                 self.db
                     .execute("DELETE FROM entries WHERE ?1='' OR account=?1", [id])?;
+                self.touched_at.borrow_mut().clear();
+                vacuum = true;
             }
             "clearBodies" => {
                 self.db
                     .execute("DELETE FROM entries WHERE kind='body'", [])?;
+                self.touched_at.borrow_mut().clear();
+                vacuum = true;
             }
             "bytes" => out = json!(self.bytes()?),
             _ if self.limit == 0 => {}
@@ -400,8 +429,12 @@ impl Cache {
             || (op == "body" && args[5].is_object())
         {
             self.trim()?;
+            vacuum = true;
         }
         tx.commit()?;
+        if vacuum {
+            let _ = self.db.execute_batch("PRAGMA incremental_vacuum(64);");
+        }
         Ok(out)
     }
 }

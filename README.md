@@ -14,7 +14,7 @@
 
 <p align="center">
   <strong><a href="https://github.com/astadon/mailite/releases/latest/download/Mailite_x64-setup.exe">下载 Windows 版 · x64</a></strong>
-  &nbsp; · &nbsp; <strong><a href="https://github.com/astadon/mailite/releases/download/v0.4.1/Mailite_0.4.1_aarch64.dmg">下载 macOS 版 · Apple Silicon</a></strong>
+  &nbsp; · &nbsp; <strong><a href="https://github.com/astadon/mailite/releases/download/v0.4.2/Mailite_0.4.2_aarch64.dmg">下载 macOS 版 · Apple Silicon</a></strong>
   &nbsp; · &nbsp; <a href="https://github.com/astadon/mailite/releases">版本记录</a>
   &nbsp; · &nbsp; <a href="docs/guide.md">使用与开发指南</a>
   &nbsp; · &nbsp; <a href="LICENSE">MIT License</a>
@@ -35,7 +35,7 @@
 ### macOS 桌面版
 
 1. 从 [GitHub Releases](https://github.com/astadon/mailite/releases/latest) 下载 DMG 和同名的 `.sha256` 校验文件。当前安装包适用于 Apple Silicon，无需安装 Node.js。
-2. 在下载目录运行 `shasum -a 256 -c Mailite_0.4.1_aarch64.dmg.sha256`，确认结果为 `OK`。
+2. 在下载目录运行 `shasum -a 256 -c Mailite_0.4.2_aarch64.dmg.sha256`，确认结果为 `OK`。
 3. 打开 DMG，将 Mailite 拖入「应用程序」。
 
 > 当前版本使用本地临时签名，未经 Apple 公证。macOS 可能阻止首次打开。请核对来源和校验值，或选择从源码运行。

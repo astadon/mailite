@@ -6,15 +6,40 @@ use lettre::{
     Message,
 };
 use native_tls::{TlsConnector, TlsStream};
+use std::sync::Mutex as StdMutex;
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpStream, ToSocketAddrs},
     time::Instant,
 };
+
 type Tls = TlsStream<TcpStream>;
 pub type Session = imap::Session<Tls>;
 type Proxy = (String, u16, bool);
+
+static PROXY_CACHE: StdMutex<Option<(Instant, Option<Proxy>)>> = StdMutex::new(None);
+const PROXY_CACHE_TTL: Duration = Duration::from_secs(5);
+
+pub fn clear_proxy_cache() {
+    *PROXY_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 fn system_proxy() -> Option<Proxy> {
+    {
+        let guard = PROXY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, cached)) = guard.as_ref() {
+            if at.elapsed() < PROXY_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+    let detected = detect_system_proxy();
+    *PROXY_CACHE.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((Instant::now(), detected.clone()));
+    detected
+}
+
+fn detect_system_proxy() -> Option<Proxy> {
     #[cfg(target_os = "macos")]
     if let Ok(out) = std::process::Command::new("/usr/sbin/scutil")
         .arg("--proxy")
@@ -215,7 +240,11 @@ fn smtp_reply(r: &mut impl BufRead) -> Result<(u16, String)> {
     }
     Err("SMTP 响应过长".into())
 }
-fn open(a: &PublicAccount, o: &Value, outgoing: bool) -> Result<(Tls, &'static str)> {
+fn open_with_socket(
+    a: &PublicAccount,
+    o: &Value,
+    outgoing: bool,
+) -> Result<(Tls, TcpStream, &'static str)> {
     let c = if outgoing { &a.smtp } else { &a.imap };
     if c.host.contains(['\r', '\n', '\0']) {
         return Err("无效地址".into());
@@ -272,15 +301,27 @@ fn open(a: &PublicAccount, o: &Value, outgoing: bool) -> Result<(Tls, &'static s
             }
         }
     }
+    let handle = tcp.try_clone().map_err(io_error)?;
     let tls = TlsConnector::new()
         .map_err(|_| "初始化 TLS 失败")?
         .connect(&c.host, tcp)
         .map_err(|_| "邮件服务器 TLS 握手失败，请检查网络或证书。")?;
+    Ok((tls, handle, route))
+}
+
+fn open(a: &PublicAccount, o: &Value, outgoing: bool) -> Result<(Tls, &'static str)> {
+    let (tls, _, route) = open_with_socket(a, o, outgoing)?;
     Ok((tls, route))
 }
-pub fn connect(s: &Service, a: &PublicAccount, password: &str, o: &Value) -> Result<Session> {
+
+pub fn connect_interruptible(
+    s: &Service,
+    a: &PublicAccount,
+    password: &str,
+    o: &Value,
+) -> Result<(Session, TcpStream)> {
     let now = Instant::now();
-    let (tls, route) = open(a, o, false)?;
+    let (tls, handle, route) = open_with_socket(a, o, false)?;
     let mut client = imap::Client::new(tls);
     if a.imap.secure {
         client.read_greeting().map_err(|_| "IMAP 问候失败")?;
@@ -291,16 +332,76 @@ pub fn connect(s: &Service, a: &PublicAccount, password: &str, o: &Value) -> Res
         .login(&a.email, password)
         .map_err(|_| "IMAP 登录失败，请检查授权码和 IMAP 设置。")?;
     if matches!(a.provider.as_str(), "163" | "126") {
-        let _ = session.run_command_and_check_ok(&format!(
+        let _ = session.run_command_and_check_ok(format!(
             r#"ID ("name" "Mailite" "version" "{}" "vendor" "Mailite")"#,
             env!("CARGO_PKG_VERSION")
         ));
     }
-    let mut stats = s.stats.lock().unwrap();
+    let mut stats = s.stats.lock().unwrap_or_else(|e| e.into_inner());
     stats[&a.id]["route"] = json!(route);
     stats[&a.id]["elapsed"] = json!(now.elapsed().as_millis());
-    Ok(session)
+    Ok((session, handle))
 }
+
+pub fn connect(s: &Service, a: &PublicAccount, password: &str, o: &Value) -> Result<Session> {
+    connect_interruptible(s, a, password, o).map(|(session, _)| session)
+}
+fn split_recipients(raw: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    for ch in raw.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if quoted && ch == '\\' {
+            current.push(ch);
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            quoted = !quoted;
+            current.push(ch);
+            continue;
+        }
+        if !quoted && matches!(ch, ',' | ';' | '，' | '；') {
+            let trimmed = current.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed.to_owned());
+            }
+            current.clear();
+        } else {
+            current.push(ch);
+        }
+    }
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        parts.push(trimmed.to_owned());
+    }
+    parts
+}
+
+fn normalize_msg_id(raw: &str) -> Option<String> {
+    let clean = raw
+        .trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim();
+    if clean.is_empty()
+        || clean.len() > 512
+        || !clean.contains('@')
+        || clean
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>'))
+    {
+        return None;
+    }
+    Some(format!("<{clean}>"))
+}
+
 fn compose(a: &PublicAccount, v: &Value, files: Files) -> Result<Message> {
     let mut msg = Message::builder().from(Mailbox::new(
         Some(a.label.clone()),
@@ -314,15 +415,16 @@ fn compose(a: &PublicAccount, v: &Value, files: Files) -> Result<Message> {
         if raw.contains(['\r', '\n']) {
             return Err("收件地址错误".into());
         }
-        for address in raw
-            .replace([';', '；', '，'], ",")
-            .parse::<Mailboxes>()
-            .map_err(|_| "收件地址格式不正确")?
-        {
-            msg = match k {
-                "cc" => msg.cc(address),
-                "bcc" => msg.bcc(address),
-                _ => msg.to(address),
+        for entry in split_recipients(raw) {
+            for address in entry
+                .parse::<Mailboxes>()
+                .map_err(|_| "收件地址格式不正确")?
+            {
+                msg = match k {
+                    "cc" => msg.cc(address),
+                    "bcc" => msg.bcc(address),
+                    _ => msg.to(address),
+                }
             }
         }
     }
@@ -331,6 +433,26 @@ fn compose(a: &PublicAccount, v: &Value, files: Files) -> Result<Message> {
         return Err("标题或发件人包含换行符".into());
     }
     msg = msg.subject(subject);
+    if let Some(reply_id) = v["inReplyTo"].as_str().and_then(normalize_msg_id) {
+        msg = msg.in_reply_to(reply_id);
+    }
+    let refs: Vec<String> = match &v["references"] {
+        Value::Array(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(normalize_msg_id)
+            .take(32)
+            .collect(),
+        Value::String(s) => s
+            .split_whitespace()
+            .filter_map(normalize_msg_id)
+            .take(32)
+            .collect(),
+        _ => Vec::new(),
+    };
+    if !refs.is_empty() {
+        msg = msg.references(refs.join(" "));
+    }
     let text = string(&v["text"]).to_owned();
     if files.is_empty() {
         msg.singlepart(SinglePart::plain(text))
@@ -481,4 +603,24 @@ fn loopback_smtp() {
     )
     .unwrap();
     thread.join().unwrap();
+
+    let threaded = compose(
+        &a,
+        &json!({
+            "to": r#""张三；研发" <z@example.com>; "Doe, Taylor" <t@example.com>"#,
+            "subject": "Re: 测试",
+            "text": "reply",
+            "inReplyTo": "<parent@example.com>",
+            "references": ["<root@example.com>", "<parent@example.com>"]
+        }),
+        vec![],
+    )
+    .unwrap();
+    let wire = String::from_utf8(threaded.formatted()).unwrap();
+    assert!(wire.contains("In-Reply-To: <parent@example.com>"), "{wire}");
+    assert!(
+        wire.contains("References: <root@example.com> <parent@example.com>"),
+        "{wire}"
+    );
+    assert_eq!(threaded.envelope().to().len(), 2);
 }

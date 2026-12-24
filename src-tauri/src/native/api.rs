@@ -10,6 +10,17 @@ pub fn string(v: &Value) -> &str {
 pub fn get<'a>(p: &'a Params, k: &str) -> &'a str {
     p.get(k).map(String::as_str).unwrap_or_default()
 }
+fn retire_connections(conns: Vec<pool::Connection>) {
+    if conns.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        for mut conn in conns {
+            let _ = conn.session.logout();
+        }
+    });
+}
+
 impl Service {
     pub(super) fn db(&self, op: &str, args: Value) -> Result<Value> {
         self.cache
@@ -23,9 +34,21 @@ impl Service {
     fn reset(&self) {
         self.network.fetch_add(1, Ordering::SeqCst);
         self.generation.fetch_add(1, Ordering::SeqCst);
-        self.pool.lock().unwrap().clear();
-        self.directories.lock().unwrap().clear();
-        *self.stats.lock().unwrap() = json!({});
+        transport::clear_proxy_cache();
+        inbox::interrupt(self);
+        let evicted: Vec<_> = self
+            .pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, conn)| conn)
+            .collect();
+        retire_connections(evicted);
+        self.directories
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        *self.stats.lock().unwrap_or_else(|e| e.into_inner()) = json!({});
     }
     fn invalidate(&self, id: &str) -> Result<()> {
         self.generation.fetch_add(1, Ordering::SeqCst);
@@ -171,7 +194,11 @@ fn handle_api(
             }
             return Ok(reply(json!({"preferences":next})));
         }
-        ["network", "stats"] => return Ok(reply(s.stats.lock().unwrap().clone())),
+        ["network", "stats"] => {
+            return Ok(reply(
+                s.stats.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            ))
+        }
         ["network", "reset"] => {
             s.reset();
             return Ok(reply(json!({"ok":true})));
@@ -182,6 +209,65 @@ fn handle_api(
                 return Ok(reply(json!({"ok":true})));
             }
             return Err("缓存读取失败".into());
+        }
+        ["contacts"] => {
+            if m == Method::GET {
+                let all = store()?.load_contacts()?;
+                let id = get(&p, "id");
+                if id.is_empty() {
+                    return Ok(reply(json!({"contacts": all})));
+                }
+                let list = all.get(id).cloned().unwrap_or_else(|| Value::Array(vec![]));
+                return Ok(reply(json!({"contacts": list})));
+            }
+            if m == Method::PUT {
+                let account_id = string(&v["accountId"]);
+                let list = v["contacts"].as_array().ok_or("联系人格式不正确。")?;
+                let saved = store()?.save_contacts(account_id, list)?;
+                return Ok(reply(json!({"contacts": saved})));
+            }
+            if m == Method::DELETE {
+                let id = get(&p, "id");
+                store()?.delete_contacts((!id.is_empty()).then_some(id))?;
+                return Ok(reply(json!({"ok": true})));
+            }
+            return Err("不支持的请求方法。".into());
+        }
+        ["drafts"] => {
+            if m == Method::GET {
+                let all = store()?.load_drafts()?;
+                let id = get(&p, "id");
+                let key = get(&p, "key");
+                if !id.is_empty() && !key.is_empty() {
+                    let draft = all
+                        .get(id)
+                        .and_then(|bucket| bucket.get(key))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    return Ok(reply(json!({"draft": draft})));
+                }
+                if !id.is_empty() {
+                    let bucket = all.get(id).cloned().unwrap_or_else(|| json!({}));
+                    return Ok(reply(json!({"drafts": bucket})));
+                }
+                return Ok(reply(json!({"drafts": all})));
+            }
+            if m == Method::PUT {
+                let account_id = string(&v["accountId"]);
+                let key = string(&v["key"]);
+                let saved = store()?.save_draft(account_id, key, &v["draft"])?;
+                return Ok(reply(json!({"draft": saved})));
+            }
+            if m == Method::DELETE {
+                let id = get(&p, "id");
+                let key = get(&p, "key");
+                store()?.delete_draft(
+                    (!id.is_empty()).then_some(id),
+                    (!key.is_empty()).then_some(key),
+                )?;
+                return Ok(reply(json!({"ok": true})));
+            }
+            return Err("不支持的请求方法。".into());
         }
         _ => {}
     }
@@ -283,69 +369,98 @@ fn handle_api(
         return Ok(reply(json!({"ok":true})));
     }
     let path = &parts[2..];
+    let use_body_structure = a.provider != "qq"
+        && !a
+            .imap
+            .host
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case("imap.qq.com");
     let lane = pool::lane(path, &m);
     let key = (id.to_owned(), lane);
     let start = std::time::Instant::now();
     let mut cached = {
-        let mut idle = s.pool.lock().unwrap();
-        idle.retain(|_, entry| entry.used.elapsed() < Duration::from_secs(90));
-        idle.remove(&key)
-    };
-    let mut retried = false;
-    let mut reused = false;
-    let mut skipped = false;
-    let (result, mut entry) = loop {
-        if network != s.network.load(Ordering::SeqCst) {
-            return Err("网络设置或账号已更改，请重试。".into());
+        let mut idle = s.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let mut expired = Vec::new();
+        let stale_keys: Vec<_> = idle
+            .iter()
+            .filter(|(_, entry)| entry.used.elapsed() >= Duration::from_secs(90))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for stale in stale_keys {
+            if let Some(conn) = idle.remove(&stale) {
+                expired.push(conn);
+            }
         }
-        let mut entry = if let Some(mut conn) = cached.take() {
-            if conn.used.elapsed() >= Duration::from_secs(15) {
-                if conn.session.noop().is_err() {
-                    retried = true;
-                    continue;
+        let taken = idle.remove(&key);
+        drop(idle);
+        retire_connections(expired);
+        taken
+    };
+    let mut reconnected = false;
+    let ((result, mut entry, reused, skipped), replayed) =
+        pool::read_with_recovery(&m, path, &p, |params| {
+            let check_network = || {
+                if network == s.network.load(Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    Err("网络设置或账号已更改，请重试。".to_string())
                 }
-                conn.selected = None;
-            }
-            reused = true;
-            conn
-        } else {
-            pool::Connection {
-                session: transport::connect(s, &a, &secret, settings)?,
-                used: std::time::Instant::now(),
-                selected: None,
-            }
-        };
-        if network != s.network.load(Ordering::SeqCst) {
-            return Err("网络设置或账号已更改，请重试。".into());
-        }
-        let result = messages::execute(
-            s,
-            &mut entry.session,
-            id,
-            path,
-            &p,
-            &v,
-            generation,
-            &mut entry.selected,
-            &mut skipped,
-        );
-        match result {
-            Err(e) if !retried && pool::retry(reused, &m, path, &p, &e) => {
-                retried = true;
-                skipped = false;
-            }
-            Err(e) => return Err(e),
-            Ok(result) => break (result, entry),
-        }
-    };
+            };
+            check_network()?;
+            // Taking the idle entry only once also drops a broken socket before
+            // starting a new login. A failed NOOP never consumes the read retry.
+            let usable = cached.take().and_then(|mut conn| {
+                if conn.used.elapsed() >= Duration::from_secs(15) {
+                    if conn.session.noop().is_err() {
+                        reconnected = true;
+                        return None;
+                    }
+                    conn.selected = None;
+                }
+                Some(conn)
+            });
+            let reused = usable.is_some();
+            let mut entry = match usable {
+                Some(conn) => conn,
+                None => {
+                    check_network()?;
+                    pool::Connection {
+                        session: transport::connect(s, &a, &secret, settings)?,
+                        used: std::time::Instant::now(),
+                        selected: None,
+                    }
+                }
+            };
+            check_network()?;
+            let mut skipped = false;
+            let result = messages::execute(
+                s,
+                &mut entry.session,
+                &messages::RequestContext {
+                    id,
+                    path,
+                    params,
+                    body: &v,
+                    generation,
+                    use_body_structure,
+                },
+                &mut entry.selected,
+                &mut skipped,
+            )?;
+            Ok((result, entry, reused, skipped))
+        })?;
+    let retried = reconnected || replayed;
     if entry.session.take_all_unsolicited().len() > 0 {
         entry.selected = None;
     }
     entry.used = std::time::Instant::now();
-    let mut idle = s.pool.lock().unwrap();
+    let mut idle = s.pool.lock().unwrap_or_else(|e| e.into_inner());
+    let mut retired = Vec::new();
     if network == s.network.load(Ordering::SeqCst) {
-        idle.insert(key, entry);
-        let mut stats = s.stats.lock().unwrap();
+        if let Some(replaced) = idle.insert(key, entry) {
+            retired.push(replaced);
+        }
+        let mut stats = s.stats.lock().unwrap_or_else(|e| e.into_inner());
         let row = &mut stats[id];
         for (key, add) in [
             ("requests", true),
@@ -361,7 +476,11 @@ fn handle_api(
             pool::Lane::List => "listMs",
             pool::Lane::Folders => "folderMs",
         }] = json!(start.elapsed().as_millis());
+    } else {
+        retired.push(entry);
     }
+    drop(idle);
+    retire_connections(retired);
     Ok(result)
 }
 fn server(v: &Value) -> Result<crate::config::ServerConfig> {

@@ -37,6 +37,21 @@ import {
 } from './contacts.js';
 import { clearImages, imageBytes, messageImages } from './image-cache.js';
 import { renderHtmlBody, renderPlainTextBody } from './mail-body.js';
+import {
+  ACTION_ICON_PATHS,
+  createAvatar,
+  createFolderIcon,
+  createIconButton,
+  createPaperclipIcon,
+  createSvgIcon,
+} from './ui-icons.js';
+import { openPrintPreview as openPrintPreviewModal } from './print-preview.js';
+import { openShortcutsHelp as openShortcutsHelpModal } from './shortcuts-help.js';
+import {
+  GMAIL_LINKS,
+  createExternalLink,
+  openGmailGuide as openGmailGuideModal,
+} from './gmail-guide.js';
 
 const PROVIDERS = {
   qq: {
@@ -84,12 +99,6 @@ const PROVIDERS = {
     secretPlaceholder: '邮箱密码或授权码',
     hint: '请向邮箱服务商确认 IMAP/SMTP 服务器地址、端口与加密方式，并确认服务已开启。',
   },
-};
-
-const GMAIL_LINKS = {
-  security: 'https://myaccount.google.com/security',
-  appPasswords: 'https://myaccount.google.com/apppasswords',
-  imapSettings: 'https://mail.google.com/mail/u/0/#settings/fwdandpop',
 };
 
 // 账户分组顺序：同类型邮箱始终挨在一起。
@@ -188,6 +197,7 @@ let autoRefreshTimer = null;
 let foldersController = null;
 let notifyEnabled = false;
 const inboxUnreadSnapshot = new Map();
+const accountSyncErrors = new Map();
 const accountRows = new Map();
 const pendingInboxChecks = new WeakSet();
 let accountOrder = [];
@@ -306,6 +316,7 @@ function syncInboxStream(stop = false) {
     pendingChanges.clear();
     pendingUnread.clear();
     listening.clear();
+    updateConnectionPill();
     return;
   }
   if (liveController) return;
@@ -315,9 +326,11 @@ function syncInboxStream(stop = false) {
     if (event.networkChanged) return void reconnectMail(false, true);
     if (event.disconnected) {
       if (listening.delete(event.id)) disconnected.add(event.id);
+      updateConnectionPill();
       return;
     }
     listening.add(event.id);
+    updateConnectionPill();
     retryAfter.delete(event.id);
     if (event.ready) verifiedAt.set(event.id, Date.now());
     if (event.ready && disconnected.delete(event.id)) event.reconcile = true;
@@ -325,6 +338,7 @@ function syncInboxStream(stop = false) {
   }, () => {
     for (const id of listening) disconnected.add(id);
     listening.clear();
+    updateConnectionPill();
   });
 }
 
@@ -573,6 +587,7 @@ function cacheElements() {
     'sidebar-update',
     'sidebar-toggle',
     'drawer-backdrop',
+    'offline-banner',
     'search-input',
     'search-clear',
     'select-all',
@@ -582,6 +597,7 @@ function cacheElements() {
     'refresh-btn',
     'notify-btn',
     'compose-btn',
+    'connection-pill',
     'advanced',
     'account-list',
     'folder-list',
@@ -668,6 +684,7 @@ function bindEvents() {
         els.searchInput.value.trim() === state.search && state.messages.length) {
       event.preventDefault();
       state.activeUid = state.messages[0].uid;
+      revealMessage(els.messageList, 0);
       updateActiveInList();
       els.messageList.querySelector('.message-item')?.focus();
     }
@@ -1075,6 +1092,7 @@ async function loadAccounts({ selectId = null, initialFolder = null } = {}) {
     prefetchAvailable = data.prefetch === true;
     realtimeAvailable = data.realtime === true;
     progressiveFolders = data.progressiveFolders === true;
+    void hydrateContacts();
     syncInboxStream();
     // 清理已删除账户的未读缓存，避免留下无主数据。
     const accountIds = new Set(state.accounts.map((account) => account.id));
@@ -1377,7 +1395,38 @@ async function autoRefresh() {
   }
 }
 
+function updateConnectionPill() {
+  const pill = els.connectionPill;
+  if (!pill) return;
+  if (!state.accounts.length) {
+    pill.hidden = true;
+    return;
+  }
+  const label = pill.querySelector('.connection-label');
+  if (!navigator.onLine) {
+    pill.hidden = false;
+    pill.classList.add('is-offline');
+    pill.classList.remove('is-live');
+    if (label) label.textContent = ui('离线缓存');
+    return;
+  }
+  if (listening.size > 0) {
+    pill.hidden = false;
+    pill.classList.add('is-live');
+    pill.classList.remove('is-offline');
+    if (label) label.textContent = ui('实时监听');
+    return;
+  }
+  pill.hidden = true;
+}
+
+function updateOfflineBanner() {
+  if (els.offlineBanner) els.offlineBanner.hidden = navigator.onLine;
+  updateConnectionPill();
+}
+
 function startAutoRefresh() {
+  updateOfflineBanner();
   let lastTick = Date.now();
   const checkWake = () => {
     const gap = Date.now() - lastTick;
@@ -1386,11 +1435,15 @@ function startAutoRefresh() {
   };
   setInterval(checkWake, 15000);
   window.addEventListener('offline', () => {
+    updateOfflineBanner();
     syncInboxStream(true);
     cancelInboxPoll();
     stopPrefetch();
   });
-  window.addEventListener('online', () => void reconnectMail());
+  window.addEventListener('online', () => {
+    updateOfflineBanner();
+    void reconnectMail();
+  });
   navigator.connection?.addEventListener('change', () => void reconnectMail());
   window.addEventListener('focus', checkWake);
   window.addEventListener('pagehide', () => syncInboxStream(true));
@@ -1425,9 +1478,9 @@ function notificationSupported() {
   return usesNativeNotificationService() || typeof window.Notification === 'function';
 }
 
-/** Windows 使用 WebView2 的通知权限与通知接口，其余桌面端走本地服务。 */
+/** 桌面端统一走本地 Rust 通知服务（支持 macOS / Windows / Linux），浏览器模式走 Web Notification。 */
 function usesNativeNotificationService() {
-  return Boolean(window.__TAURI_INTERNALS__?.invoke) && !/Windows/i.test(navigator.userAgent);
+  return Boolean(window.__TAURI_INTERNALS__?.invoke);
 }
 
 async function currentNotificationPermission() {
@@ -1630,12 +1683,15 @@ function pollAccountInboxes(firstPage, only) {
       lastSync.set(account.id, Date.now());
       verifiedAt.set(account.id, Date.now());
       retryAfter.delete(account.id);
+      if (accountSyncErrors.delete(account.id)) updateAccountUnreadBadge(account.id);
       if (prefs.preload && !prefs.oldest) ready.push(account);
     } catch (error) {
       if (error?.name === 'AbortError') return;
       if (!background(account)) return;
       const delay = Math.min(300000, (retryAfter.get(account.id)?.delay || 15000) * 2);
       retryAfter.set(account.id, { delay, until: Date.now() + delay });
+      accountSyncErrors.set(account.id, error?.message || '同步失败');
+      updateAccountUnreadBadge(account.id);
     } finally {
       if (!controller.signal.aborted) pendingInboxChecks.delete(account);
     }
@@ -1771,12 +1827,17 @@ function renderAccounts() {
       }
       main.append(badge, text);
 
-      // 账户级未读徽标：无需切换账户即可看出哪个邮箱有新邮件。
+      // 账户级未读徽标与同步异常提示：无需切换账户即可掌握各邮箱状态。
+      const syncErr = document.createElement('span');
+      syncErr.className = 'account-error';
+      syncErr.textContent = '!';
+      syncErr.setAttribute('aria-hidden', 'true');
+      syncErr.hidden = true;
       const unreadPill = document.createElement('span');
       unreadPill.className = 'account-unread';
       unreadPill.dataset.accountId = account.id;
       unreadPill.setAttribute('aria-hidden', 'true');
-      main.append(unreadPill);
+      main.append(syncErr, unreadPill);
       if (account.id === state.currentAccountId) main.setAttribute('aria-current', 'true');
       accountRows.set(account.id, item);
 
@@ -1805,11 +1866,23 @@ function updateAccountUnreadBadge(id) {
   const main = accountRows.get(id)?.firstElementChild;
   if (!main) return;
   const pill = main.querySelector('.account-unread');
+  const errDot = main.querySelector('.account-error');
   const count = inboxUnreadSnapshot.get(id) || 0;
+  const err = accountSyncErrors.get(id) || '';
   pill.hidden = count === 0;
   pill.textContent = count > 999 ? '999+' : String(count);
   pill.title = count > 0 ? `${count} 封未读邮件` : '';
-  main.setAttribute('aria-label', `切换到账户 ${main.title}${count ? '，' + count + ' 封未读' : ''}`);
+  if (errDot) {
+    errDot.hidden = !err;
+    errDot.title = err ? `同步异常：${err}` : '';
+  }
+  const email = main.dataset.email || main.title.split('\n')[0];
+  main.dataset.email = email;
+  main.title = err ? `${email}\n同步异常：${err}` : email;
+  main.setAttribute(
+    'aria-label',
+    `切换到账户 ${email}${count ? '，' + count + ' 封未读' : ''}${err ? '，同步异常' : ''}`,
+  );
 }
 
 /** 多账户时在列表标题右侧显示当前邮箱，单账户时隐藏以免占用高度。 */
@@ -1878,8 +1951,36 @@ function openAccountMenu(anchor, accountId) {
   anchor.setAttribute('aria-expanded', 'true');
   accountMenu = menu;
   accountMenuAnchor = anchor;
+  const menuItems = () => Array.from(menu.querySelectorAll('[role="menuitem"]:not([disabled])'));
+  menu.addEventListener('keydown', (event) => {
+    const items = menuItems();
+    if (!items.length) return;
+    const current = items.indexOf(document.activeElement);
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      items[(current + 1) % items.length].focus();
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      items[(current - 1 + items.length) % items.length].focus();
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      items[0].focus();
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      items[items.length - 1].focus();
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      const target = accountMenuAnchor;
+      closeAccountMenu();
+      target?.focus();
+    } else if (event.key === 'Tab') {
+      closeAccountMenu();
+    }
+  });
+  menuItems()[0]?.focus();
   window.addEventListener('resize', closeAccountMenu);
-  document.querySelector('.sidebar')?.addEventListener('scroll', closeAccountMenu, { once: true });
+  (document.querySelector('.sidebar-content') || document.querySelector('.sidebar'))
+    ?.addEventListener('scroll', closeAccountMenu, { once: true });
 }
 
 function closeAccountMenu() {
@@ -1891,7 +1992,8 @@ function closeAccountMenu() {
   accountMenu.remove();
   accountMenu = null;
   window.removeEventListener('resize', closeAccountMenu);
-  document.querySelector('.sidebar')?.removeEventListener('scroll', closeAccountMenu);
+  (document.querySelector('.sidebar-content') || document.querySelector('.sidebar'))
+    ?.removeEventListener('scroll', closeAccountMenu);
 }
 
 function accountItemFromEvent(event) {
@@ -2025,140 +2127,6 @@ function createProviderBadge({ provider, id }) {
   if (profile?.color) { badge.style.background = profile.color; badge.style.color = '#fff'; }
   badge.setAttribute('aria-hidden', 'true');
   return badge;
-}
-
-/* ---------------- 通用视觉元素 ---------------- */
-
-const AVATAR_COLORS = [
-  '#1a73e8',
-  '#188038',
-  '#d93025',
-  '#b06000',
-  '#9334e6',
-  '#0b8a8d',
-  '#c5221f',
-  '#1967d2',
-  '#7b1fa2',
-  '#00796b',
-];
-
-/** 根据名称或邮箱生成稳定的头像颜色。 */
-function avatarColor(seedText) {
-  let hash = 0;
-  for (const char of String(seedText || '')) {
-    hash = (hash * 31 + (char.codePointAt(0) || 0)) >>> 0;
-  }
-  return AVATAR_COLORS[hash % AVATAR_COLORS.length];
-}
-
-/** 创建圆形头像：显示名称首字符，颜色由名称或邮箱稳定生成。 */
-function createAvatar(label, seedText, extraClass = '') {
-  const avatar = document.createElement('span');
-  avatar.className = `avatar ${extraClass}`.trim();
-  avatar.style.setProperty('--avatar-bg', avatarColor(seedText || label));
-  const first = [...String(label || '').trim()][0] || '?';
-  avatar.textContent = first.toUpperCase();
-  avatar.setAttribute('aria-hidden', 'true');
-  return avatar;
-}
-
-const FOLDER_ICON_PATHS = {
-  '\\inbox': [
-    'M22 12h-6l-2 3h-4l-2-3H2',
-    'M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z',
-  ],
-  '\\sent': ['M22 2 11 13', 'M22 2 15 22 11 13 2 9 22 2'],
-  '\\drafts': ['M12 20h9', 'M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z'],
-  '\\trash': [
-    'M3 6h18',
-    'M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6',
-    'M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2',
-  ],
-  '\\junk': ['M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20Z', 'M4.9 4.9l14.2 14.2'],
-  '\\spam': ['M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20Z', 'M4.9 4.9l14.2 14.2'],
-  '\\archive': ['M21 8v13H3V8', 'M1 3h22v5H1z', 'M10 12h4'],
-  '\\flagged': ['M12 3l2.7 5.6 6.1.8-4.5 4.2 1.1 6-5.4-3-5.4 3 1.1-6L3.2 9.4l6.1-.8Z'],
-  '\\all': ['M12 2 2 7l10 5 10-5-10-5Z', 'M2 17l10 5 10-5', 'M2 12l10 5 10-5'],
-};
-
-const DEFAULT_FOLDER_ICON = ['M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z'];
-
-/** 创建内联 SVG 描边图标，避免引入外部资源。 */
-function createSvgIcon(paths, size = 16) {
-  const svg = document.createElementNS(SVG_NS, 'svg');
-  svg.setAttribute('viewBox', '0 0 24 24');
-  svg.setAttribute('width', String(size));
-  svg.setAttribute('height', String(size));
-  svg.setAttribute('fill', 'none');
-  svg.setAttribute('stroke', 'currentColor');
-  svg.setAttribute('stroke-width', '1.8');
-  svg.setAttribute('stroke-linecap', 'round');
-  svg.setAttribute('stroke-linejoin', 'round');
-  svg.setAttribute('aria-hidden', 'true');
-  for (const d of paths) {
-    const path = document.createElementNS(SVG_NS, 'path');
-    path.setAttribute('d', d);
-    svg.append(path);
-  }
-  return svg;
-}
-
-/** 文件夹图标：收件箱、已发送等特殊文件夹使用专属图标，其余为通用文件夹。 */
-function createFolderIcon(folder) {
-  const special = typeof folder?.specialUse === 'string' ? folder.specialUse.toLowerCase() : '';
-  const paths =
-    FOLDER_ICON_PATHS[special] ||
-    (folder?.path === 'INBOX' ? FOLDER_ICON_PATHS['\\inbox'] : DEFAULT_FOLDER_ICON);
-  const svg = createSvgIcon(paths);
-  svg.classList.add('folder-icon');
-  return svg;
-}
-
-const ACTION_ICON_PATHS = {
-  star: ['M12 3l2.7 5.6 6.1.8-4.5 4.2 1.1 6-5.4-3-5.4 3 1.1-6L3.2 9.4l6.1-.8Z'],
-  mail: [
-    'M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z',
-    'm22 6-10 7L2 6',
-  ],
-  mailOpen: [
-    'M21.2 8.4c.5.4.8 1 .8 1.6v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V10c0-.6.3-1.2.8-1.6l8-6a2 2 0 0 1 2.4 0Z',
-    'm22 10-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 10',
-  ],
-  download: ['M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4', 'M7 10l5 5 5-5', 'M12 15V3'],
-  printer: [
-    'M6 9V2h12v7',
-    'M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2',
-    'M6 14h12v8H6z',
-  ],
-  eye: ['M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z', 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z'],
-  reply: ['M9 17 4 12l5-5', 'M20 18v-2a4 4 0 0 0-4-4H4'],
-  replyAll: ['m7 17-5-5 5-5', 'm12 17-5-5 5-5', 'M22 18v-2a4 4 0 0 0-4-4H7'],
-  forward: ['m15 17 5-5-5-5', 'M4 18v-2a4 4 0 0 1 4-4h12'],
-  trash: [
-    'M3 6h18',
-    'M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6',
-    'M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2',
-  ],
-};
-
-/** 阅读工具栏图标按钮：紧凑排列，悬停显示完整含义。 */
-function createIconButton(paths, { ariaLabel, title, action, href, danger = false, filled = false } = {}) {
-  const node = href ? document.createElement('a') : document.createElement('button');
-  node.className = 'icon-btn reader-action';
-  if (href) {
-    node.href = href;
-    node.setAttribute('download', '');
-  } else {
-    node.type = 'button';
-  }
-  if (action) node.dataset.action = action;
-  if (ariaLabel) node.setAttribute('aria-label', ariaLabel);
-  if (title) node.title = ui(title);
-  if (danger) node.classList.add('danger');
-  const icon = createSvgIcon(paths, 17);
-  if (filled) icon.setAttribute('fill', 'currentColor');
-  node.append(icon);
-  return node;
 }
 
 /** 阅读工具栏中的图标+文字按钮，窄屏会隐藏文字只留图标。 */
@@ -2306,6 +2274,7 @@ function showOnboarding(visible) {
   els.app.classList.toggle('no-accounts', visible);
   els.searchInput.disabled = visible;
   els.composeBtn.disabled = visible;
+  updateConnectionPill();
 }
 
 async function testAccount(accountId, button) {
@@ -2345,6 +2314,13 @@ async function removeAccount(accountId) {
     readerCache.clear(accountId);
     lastSync.delete(accountId);
     connectionResults.delete(accountId);
+    accountSyncErrors.delete(accountId);
+    contactsCache.delete(accountId);
+    for (const key of [...positions.keys()]) {
+      try {
+        if (JSON.parse(key)[0] === accountId) positions.delete(key);
+      } catch { /* ignore */ }
+    }
     const profiles = { ...prefs.profiles };
     delete profiles[accountId];
     const lastFolders = { ...prefs.lastFolders };
@@ -2548,7 +2524,14 @@ async function loadMessages({ page = 1, append = false, silent = false, restore 
       return loadMessages({ page: 1 });
     }
     if (cached || inPlace) {
-      toast(`刷新失败，已保留当前邮件：${error.message}`, 'error');
+      toast(`刷新失败，已保留当前邮件：${error.message}`, 'error', {
+        actionLabel: '重试', duration: 9000,
+        onAction: () => {
+          if (requestId !== messagesRequestId || accountId !== state.currentAccountId ||
+              folder !== state.currentFolder || state.loadingMessages) return;
+          return loadMessages({ restore: true });
+        },
+      });
       return;
     }
     if (silent) return;
@@ -2599,7 +2582,9 @@ function schedulePreviews(id, folder, data, requestId, signal) {
       return;
     }
     const prioritySignal = lowPriority.signal;
-    const pending = data.messages.filter(row => !row.previewLoaded);
+    const missing = data.messages.filter(row => !row.previewLoaded);
+    // 轻量重连后按小批补摘要，避免立即重发刚断开的整页正文请求。
+    const pending = data.recovered ? missing.slice(0, 5) : missing;
     if (!pending.length) return;
     try {
       const result = await api.listMessages(id, {
@@ -2623,6 +2608,9 @@ function schedulePreviews(id, folder, data, requestId, signal) {
         }
         const line = item?.querySelector('.message-line2');
         if (line && snippet && !line.querySelector('.message-snippet')) appendSnippet(line, snippet);
+      }
+      if (missing.length > pending.length) {
+        schedulePreviews(id, folder, { ...data, messages: missing.slice(pending.length) }, requestId, signal);
       }
     } catch {
       if (prioritySignal.aborted && !signal.aborted) schedulePreviews(id, folder, data, requestId, signal);
@@ -2690,28 +2678,6 @@ function renderListSkeleton() {
     fragment.append(item);
   }
   els.messageList.replaceChildren(fragment);
-}
-
-const SVG_NS = 'http://www.w3.org/2000/svg';
-
-/** 列表中的回形针附件图标（内联 SVG，不引入外部资源）。 */
-function createPaperclipIcon() {
-  const svg = document.createElementNS(SVG_NS, 'svg');
-  svg.setAttribute('viewBox', '0 0 24 24');
-  svg.setAttribute('width', '13');
-  svg.setAttribute('height', '13');
-  svg.setAttribute('fill', 'none');
-  svg.setAttribute('stroke', 'currentColor');
-  svg.setAttribute('stroke-width', '1.8');
-  svg.setAttribute('stroke-linecap', 'round');
-  svg.setAttribute('aria-hidden', 'true');
-  const path = document.createElementNS(SVG_NS, 'path');
-  path.setAttribute(
-    'd',
-    'M21.4 11.6l-8.5 8.5a6 6 0 0 1-8.5-8.5l8.5-8.5a4 4 0 0 1 5.7 5.7l-8.5 8.5a2 2 0 0 1-2.8-2.8l7.8-7.8',
-  );
-  svg.append(path);
-  return svg;
 }
 
 function renderMessages({ appendFrom, keepPosition = false } = {}) {
@@ -3388,7 +3354,7 @@ function openMessage(uid, { keyboard = false, preview = null, force = false, rem
   const summary = row || preview;
   options.force = force;
   options.validity = row ? state.listCursor?.validity : undefined;
-  options.compact = summary?.size > 0 && summary.size <= 65536 && !summary.hasAttachments;
+  options.compact = summary?.size > 0 && summary.size <= 131072 && !summary.hasAttachments;
   const started = performance.now();
   const cached = readerCache.getCached(accountId, options, summary);
   if (!cached) renderReaderLoading(summary);
@@ -3410,6 +3376,7 @@ function openMessage(uid, { keyboard = false, preview = null, force = false, rem
         message.flagged = !!(listed || row).flagged;
       }
       message.validity = options.validity;
+      message.allowRemoteImages = !!remote;
       renderReader(message);
       if (!restoring) {
         const source = cached ? 'memory' : message.fromCache ? 'disk' : 'network';
@@ -3794,7 +3761,12 @@ function renderReader(message) {
         if (!images.suspend(cached.article, cached.body, cached.release)) cached.release();
       };
     } else {
-      const release = renderHtmlBody(body, html, text, { size: prefs.bodySize, dark });
+      const release = renderHtmlBody(body, html, text, {
+        size: prefs.bodySize,
+        dark,
+        remote: message.allowRemoteImages ?? prefs.remote,
+        lang: prefs.language,
+      });
       releaseMailBody = () => {
         if (!images?.suspend(article, body, release)) release?.();
       };
@@ -3971,6 +3943,8 @@ function previewKind(contentType) {
   return '';
 }
 
+let previewController = null;
+
 async function previewAttachment({ folder, uid, index, part, filename, contentType, size }) {
   const kind = previewKind(contentType);
   if (!kind) return;
@@ -3979,11 +3953,16 @@ async function previewAttachment({ folder, uid, index, part, filename, contentTy
     return;
   }
 
-  const url = attachmentUrl(state.currentAccountId, { folder, uid, index, part, validity: state.currentMessage?.validity });
+  previewController?.abort();
+  const controller = new AbortController();
+  previewController = controller;
+  const accountId = state.currentAccountId;
+  const url = attachmentUrl(accountId, { folder, uid, index, part, validity: state.currentMessage?.validity });
   try {
-    const res = await fetch(url);
+    const res = await fetch(url, { signal: controller.signal });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const blob = await res.blob();
+    if (controller.signal.aborted || state.currentAccountId !== accountId || state.selectedUid !== uid) return;
     if (blob.size > MAX_PREVIEW_BYTES) {
       toast('附件超过 1MB，请下载后查看。', 'error');
       return;
@@ -3994,6 +3973,7 @@ async function previewAttachment({ folder, uid, index, part, filename, contentTy
       openAttachmentPreview({ kind, filename, url, objectUrl });
     } else {
       let text = await blob.text();
+      if (controller.signal.aborted || state.currentAccountId !== accountId || state.selectedUid !== uid) return;
       let truncated = false;
       if (text.length > MAX_TEXT_PREVIEW_CHARS) {
         text = text.slice(0, MAX_TEXT_PREVIEW_CHARS);
@@ -4002,7 +3982,10 @@ async function previewAttachment({ folder, uid, index, part, filename, contentTy
       openAttachmentPreview({ kind, filename, url, text, truncated });
     }
   } catch (error) {
+    if (error?.name === 'AbortError' || controller.signal.aborted) return;
     toast(`附件预览失败：${error.message}`, 'error');
+  } finally {
+    if (previewController === controller) previewController = null;
   }
 }
 
@@ -4017,7 +4000,9 @@ function openAttachmentPreview({ kind, filename, url, objectUrl, text, truncated
   const header = document.createElement('div');
   header.className = 'modal-header';
   const heading = document.createElement('h2');
+  heading.id = `preview-title-${++fieldCounter}`;
   heading.textContent = filename;
+  modal.setAttribute('aria-labelledby', heading.id);
   const close = makeButton('✕', 'modal-close', { ariaLabel: '关闭附件预览' });
   header.append(heading, close);
 
@@ -4448,7 +4433,7 @@ function openCompose({ replyTo = null, mode = 'new' } = {}) {
     if (signature) textArea.value = `\n\n${signature}`;
   }
 
-  const { picker, files } = createAttachmentPicker(overlay, modal, {
+  const { picker, files, addFiles } = createAttachmentPicker(overlay, modal, {
     attachmentKind, createPaperclipIcon, createSvgIcon,
   });
   // 仅在用户修改内容或添加附件后确认关闭。
@@ -4505,14 +4490,131 @@ function openCompose({ replyTo = null, mode = 'new' } = {}) {
 
   toField.append(extraToggles);
   bodyField.classList.add('compose-text');
-  body.append(toField, ccField, bccField, subjectField, bodyField, picker);
+
+  const draftKey = replyTo?.uid ? `${mode}:${replyTo.uid}` : 'new';
+  const draftController = new AbortController();
+  let draftTimer = null;
+  let draftSaved = false;
+  const draftBanner = document.createElement('div');
+  draftBanner.className = 'compose-draft-banner';
+  draftBanner.hidden = true;
+
+  const forwardFiles = mode === 'forward' && Array.isArray(replyTo?.attachments)
+    ? replyTo.attachments.filter((item) => !item.inline)
+    : [];
+  const forwardBar = document.createElement('div');
+  forwardBar.className = 'compose-forward-attachments';
+  forwardBar.hidden = forwardFiles.length === 0;
+  if (forwardFiles.length > 0) {
+    const label = document.createElement('span');
+    label.textContent = `原邮件包含 ${forwardFiles.length} 个附件`;
+    const attachBtn = makeButton('带入原附件', 'mini-btn', { type: 'button' });
+    attachBtn.addEventListener('click', async () => {
+      attachBtn.disabled = true;
+      attachBtn.textContent = '正在加载附件…';
+      try {
+        const fetched = [];
+        for (const item of forwardFiles.slice(0, 3)) {
+          const url = attachmentUrl(accountId, {
+            folder: replyTo.folder || state.currentFolder,
+            uid: replyTo.uid,
+            index: item.index,
+            part: item.part,
+            validity: replyTo.validity,
+          });
+          const res = await fetch(url, { signal: draftController.signal });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const blob = await res.blob();
+          const name = item.filename || `附件${(item.index ?? 0) + 1}`;
+          const type = item.contentType || blob.type || 'application/octet-stream';
+          fetched.push(new File([blob], name, { type }));
+        }
+        if (fetched.length && overlay.isConnected) {
+          addFiles(fetched);
+          forwardBar.hidden = true;
+        }
+      } catch (error) {
+        if (error?.name !== 'AbortError') {
+          toast(`带入原附件失败：${error.message}`, 'error');
+          attachBtn.disabled = false;
+          attachBtn.textContent = '带入原附件';
+        }
+      }
+    });
+    forwardBar.append(label, attachBtn);
+  }
+
+  body.append(draftBanner, toField, ccField, bccField, subjectField, bodyField, forwardBar, picker);
+
+  const scheduleDraftSave = () => {
+    clearTimeout(draftTimer);
+    if (busy) return;
+    const current = composeSnapshot();
+    const dirty = Object.keys(current).some((key) => current[key] !== initialCompose[key]);
+    if (!dirty) return;
+    draftTimer = setTimeout(() => {
+      if (!overlay.isConnected || busy) return;
+      api
+        .saveDraft(accountId, draftKey, composeSnapshot())
+        .then(() => {
+          draftSaved = true;
+          if (overlay.isConnected && !busy) status.textContent = `${sendHint} · 草稿已自动保存`;
+        })
+        .catch(() => {
+          // 模拟测试或服务端未启用草稿时静默忽略。
+        });
+    }, 1200);
+  };
+
+  api
+    .getDraft(accountId, draftKey, draftController.signal)
+    .then((data) => {
+      const saved = data?.draft;
+      if (!saved || !overlay.isConnected || draftController.signal.aborted) return;
+      const hasContent = ['to', 'cc', 'bcc', 'subject', 'text'].some(
+        (key) => typeof saved[key] === 'string' && saved[key] !== initialCompose[key] && saved[key].trim(),
+      );
+      if (!hasContent) return;
+      const info = document.createElement('span');
+      info.textContent = '发现上次未发送的本地草稿';
+      const actions = document.createElement('span');
+      actions.className = 'compose-draft-actions';
+      const restoreBtn = makeButton('恢复草稿', 'mini-btn', { type: 'button' });
+      const discardBtn = makeButton('丢弃', 'mini-btn', { type: 'button' });
+      restoreBtn.addEventListener('click', () => {
+        if (typeof saved.to === 'string') toInput.value = saved.to;
+        if (typeof saved.cc === 'string') {
+          ccInput.value = saved.cc;
+          if (saved.cc.trim()) revealCc();
+        }
+        if (typeof saved.bcc === 'string') {
+          bccInput.value = saved.bcc;
+          if (saved.bcc.trim()) revealBcc();
+        }
+        if (typeof saved.subject === 'string') subjectInput.value = saved.subject;
+        if (typeof saved.text === 'string') textArea.value = saved.text;
+        draftSaved = true;
+        draftBanner.hidden = true;
+      });
+      discardBtn.addEventListener('click', () => {
+        draftBanner.hidden = true;
+        void api.deleteDraft(accountId, draftKey).catch(() => {});
+      });
+      actions.append(restoreBtn, discardBtn);
+      draftBanner.replaceChildren(info, actions);
+      draftBanner.hidden = false;
+    })
+    .catch(() => {});
 
   for (const [input, field] of [
     ...recipients,
     [subjectInput, subjectField],
     [textArea, bodyField],
   ]) {
-    input.addEventListener('input', () => setFieldError(field, ''));
+    input.addEventListener('input', () => {
+      setFieldError(field, '');
+      scheduleDraftSave();
+    });
     if (input !== textArea) {
       const updateTitle = () => { input.title = input.value.trim(); };
       input.addEventListener('blur', updateTitle);
@@ -4575,7 +4677,11 @@ function openCompose({ replyTo = null, mode = 'new' } = {}) {
       danger: true,
     }).then(ok => {
       closePending = false;
-      if (ok) closeModal(overlay);
+      if (ok) {
+        clearTimeout(draftTimer);
+        if (draftSaved) void api.deleteDraft(accountId, draftKey).catch(() => {});
+        closeModal(overlay);
+      }
     });
     return false;
   };
@@ -4637,7 +4743,28 @@ function openCompose({ replyTo = null, mode = 'new' } = {}) {
     }
     setBusy(true);
     try {
-      const result = await api.sendMessage(accountId, { to, cc, bcc, subject, text, attachments: files });
+      const payload = { to, cc, bcc, subject, text, attachments: files };
+      if (replyTo && mode !== 'forward') {
+        if (typeof replyTo.messageId === 'string' && replyTo.messageId.trim()) {
+          payload.inReplyTo = replyTo.messageId.trim();
+        }
+        const refs = [];
+        const seenRefs = new Set();
+        const pushRef = (value) => {
+          const clean = typeof value === 'string' ? value.trim() : '';
+          if (!clean || seenRefs.has(clean)) return;
+          seenRefs.add(clean);
+          refs.push(clean);
+        };
+        if (Array.isArray(replyTo.references)) {
+          for (const ref of replyTo.references) pushRef(ref);
+        } else if (typeof replyTo.references === 'string') {
+          for (const ref of replyTo.references.split(/\s+/)) pushRef(ref);
+        }
+        if (payload.inReplyTo) pushRef(payload.inReplyTo);
+        if (refs.length) payload.references = refs;
+      }
+      const result = await api.sendMessage(accountId, payload);
       if (result?.ok !== true) {
         setBusy(false);
         setError(unknownDelivery);
@@ -4651,6 +4778,8 @@ function openCompose({ replyTo = null, mode = 'new' } = {}) {
       return;
     }
     // SMTP 已成功，后续本地存储错误不应引导用户再次发送。
+    clearTimeout(draftTimer);
+    void api.deleteDraft(accountId, draftKey).catch(() => {});
     closeModal(overlay);
     toast('邮件已发送', 'success');
     try {
@@ -4662,7 +4791,13 @@ function openCompose({ replyTo = null, mode = 'new' } = {}) {
     }
   });
 
-  showModal(overlay, { canClose });
+  showModal(overlay, {
+    canClose,
+    onClose: () => {
+      clearTimeout(draftTimer);
+      draftController.abort();
+    },
+  });
   requestAnimationFrame(() => {
     if (mode === 'new' || mode === 'forward') {
       toInput.focus();
@@ -4693,33 +4828,86 @@ function currentAccountEmail() {
 const CONTACT_PREFIX = 'mailite:contacts:';
 const CONTACT_LIMIT = 100;
 const CONTACT_SUGGESTIONS = 6;
+const contactsCache = new Map();
+let contactsHydratePromise = null;
 
-function loadContacts(accountId) {
+function sanitizeContactList(data) {
+  if (!Array.isArray(data)) return [];
+  return data
+    .filter(
+      (item) =>
+        item &&
+        typeof item.address === 'string' &&
+        item.address.includes('@') &&
+        !/[\s<>]/.test(item.address),
+    )
+    .slice(0, CONTACT_LIMIT);
+}
+
+function readLocalContacts(accountId) {
   try {
     const raw = localStorage.getItem(`${CONTACT_PREFIX}${accountId}`);
-    if (!raw) return [];
-    const data = JSON.parse(raw);
-    if (!Array.isArray(data)) return [];
-    return data
-      .filter(
-        (item) =>
-          item &&
-          typeof item.address === 'string' &&
-          item.address.includes('@') &&
-          !/[\s<>]/.test(item.address),
-      )
-      .slice(0, CONTACT_LIMIT);
+    return raw ? sanitizeContactList(JSON.parse(raw)) : [];
   } catch {
     return [];
   }
 }
 
+async function hydrateContacts() {
+  if (contactsHydratePromise) return contactsHydratePromise;
+  contactsHydratePromise = api
+    .getContacts()
+    .then((data) => {
+      const remoteMap = data?.contacts && typeof data.contacts === 'object' ? data.contacts : {};
+      for (const [accountId, list] of Object.entries(remoteMap)) {
+        const clean = sanitizeContactList(list);
+        const existing = mergeContacts(contactsCache.get(accountId) || [], readLocalContacts(accountId), {
+          limit: CONTACT_LIMIT,
+        });
+        const merged = mergeContacts(clean, existing, { limit: CONTACT_LIMIT });
+        contactsCache.set(accountId, merged);
+      }
+      // 迁移历史上保存在 localStorage 中的联系人到后端加密存储。
+      try {
+        for (const key of Object.keys(localStorage)) {
+          if (!key.startsWith(CONTACT_PREFIX)) continue;
+          const accountId = key.slice(CONTACT_PREFIX.length);
+          if (!accountId) continue;
+          const localList = readLocalContacts(accountId);
+          if (!localList.length) continue;
+          const remoteList = sanitizeContactList(remoteMap[accountId]);
+          const merged = mergeContacts(localList, remoteList, { limit: CONTACT_LIMIT });
+          contactsCache.set(accountId, merged);
+          if (merged.length > remoteList.length) {
+            void api.saveContacts(accountId, merged).catch(() => {});
+          }
+        }
+      } catch {
+        // localStorage 不可访问时忽略迁移。
+      }
+    })
+    .catch(() => {
+      // 兼容模拟测试或旧服务未实现 /api/contacts 时静默降级到 localStorage。
+    });
+  return contactsHydratePromise;
+}
+
+function loadContacts(accountId) {
+  const localList = readLocalContacts(accountId);
+  const cached = contactsCache.get(accountId) || [];
+  if (!cached.length) return localList;
+  if (!localList.length) return cached;
+  return mergeContacts(localList, cached, { limit: CONTACT_LIMIT });
+}
+
 function saveContacts(accountId, contacts) {
+  contactsCache.set(accountId, contacts);
   try {
     localStorage.setItem(`${CONTACT_PREFIX}${accountId}`, JSON.stringify(contacts));
   } catch {
     // localStorage 不可用时静默降级，不影响收发邮件。
   }
+  void api.saveContacts(accountId, contacts).catch(() => {});
 }
 
 /** 记录联系人：最新使用的排在前面，自动去重并排除当前账户自己的地址。 */
@@ -5148,6 +5336,28 @@ function openAccountModal(presetProvider = '', account = null) {
   close.addEventListener('click', requestClose);
   cancel.addEventListener('click', requestClose);
 
+  const readCustomServers = () => {
+    const servers = {
+      imap: { host: imapHost.value.trim(), port: imapPort.value, secure: imapSecure.checked },
+      smtp: { host: smtpHost.value.trim(), port: smtpPort.value, secure: smtpSecure.checked },
+    };
+    for (const [name, server] of Object.entries(servers)) {
+      if (!server.host) {
+        setError(`请填写 ${name.toUpperCase()} 服务器地址。`);
+        return null;
+      }
+      const port = Number(server.port);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        setError(`${name.toUpperCase()} 端口必须是 1-65535 之间的整数。`);
+        return null;
+      }
+    }
+    return {
+      imap: { host: servers.imap.host, port: Number(servers.imap.port), secure: servers.imap.secure },
+      smtp: { host: servers.smtp.host, port: Number(servers.smtp.port), secure: servers.smtp.secure },
+    };
+  };
+
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     if (busy) return;
@@ -5164,23 +5374,10 @@ function openAccountModal(presetProvider = '', account = null) {
       if (secret) payload.secret = secret;
 
       if (provider === 'custom') {
-        const servers = {
-          imap: { host: imapHost.value.trim(), port: imapPort.value, secure: imapSecure.checked },
-          smtp: { host: smtpHost.value.trim(), port: smtpPort.value, secure: smtpSecure.checked },
-        };
-        for (const [name, server] of Object.entries(servers)) {
-          if (!server.host) {
-            setError(`请填写 ${name.toUpperCase()} 服务器地址。`);
-            return;
-          }
-          const port = Number(server.port);
-          if (!Number.isInteger(port) || port < 1 || port > 65535) {
-            setError(`${name.toUpperCase()} 端口必须是 1-65535 之间的整数。`);
-            return;
-          }
-        }
-        payload.imap = { host: servers.imap.host, port: Number(servers.imap.port), secure: servers.imap.secure };
-        payload.smtp = { host: servers.smtp.host, port: Number(servers.smtp.port), secure: servers.smtp.secure };
+        const custom = readCustomServers();
+        if (!custom) return;
+        payload.imap = custom.imap;
+        payload.smtp = custom.smtp;
       }
 
       const needsValidation = Boolean(payload.secret || payload.imap || payload.smtp);
@@ -5240,23 +5437,10 @@ function openAccountModal(presetProvider = '', account = null) {
       signature: signatureInput.value.trim(),
     };
     if (provider === 'custom') {
-      const servers = {
-        imap: { host: imapHost.value.trim(), port: imapPort.value, secure: imapSecure.checked },
-        smtp: { host: smtpHost.value.trim(), port: smtpPort.value, secure: smtpSecure.checked },
-      };
-      for (const [name, server] of Object.entries(servers)) {
-        if (!server.host) {
-          setError(`请填写 ${name.toUpperCase()} 服务器地址。`);
-          return;
-        }
-        const port = Number(server.port);
-        if (!Number.isInteger(port) || port < 1 || port > 65535) {
-          setError(`${name.toUpperCase()} 端口必须是 1-65535 之间的整数。`);
-          return;
-        }
-      }
-      payload.imap = { host: servers.imap.host, port: Number(servers.imap.port), secure: servers.imap.secure };
-      payload.smtp = { host: servers.smtp.host, port: Number(servers.smtp.port), secure: servers.smtp.secure };
+      const custom = readCustomServers();
+      if (!custom) return;
+      payload.imap = custom.imap;
+      payload.smtp = custom.smtp;
     }
 
     setBusy(true);
@@ -5278,350 +5462,16 @@ function openAccountModal(presetProvider = '', account = null) {
 
 /* ---------------- 通用弹窗 / 提示 ---------------- */
 
-const SHORTCUT_GROUPS = [
-  {
-    title: '列表导航',
-    items: [
-      { keys: ['/'], label: '聚焦搜索框' },
-      { keys: [IS_MAC ? '⌘' : 'Ctrl', 'F'], label: '搜索当前文件夹' },
-      { keys: [IS_MAC ? '⌘' : 'Ctrl', 'Shift', 'F'], label: '高级搜索' },
-      { keys: ['j', '↓'], label: '下移高亮' },
-      { keys: ['k', '↑'], label: '上移高亮' },
-      { keys: ['Enter'], label: '打开高亮的邮件' },
-      { keys: ['s'], label: '给高亮邮件加星/取消星标' },
-      { keys: ['Shift', 'I'], label: '将高亮邮件标为已读' },
-      { keys: ['Shift', 'U'], label: '将高亮邮件标为未读' },
-      { keys: [IS_MAC ? '⌘' : 'Ctrl', 'A'], label: '全选已加载邮件' },
-      { keys: ['u'], label: '关闭阅读区，返回列表' },
-      { keys: ['Shift', '点击勾选框'], label: '连续选择或取消选择' },
-      { keys: ['Esc'], label: '关闭弹窗、侧栏或取消选择' },
-    ],
-  },
-  {
-    title: '阅读邮件',
-    items: [
-      { keys: ['j', '↓'], label: '下一封邮件' },
-      { keys: ['k', '↑'], label: '上一封邮件' },
-      { keys: ['r'], label: '回复' },
-      { keys: ['a'], label: '全部回复' },
-      { keys: ['f'], label: '转发' },
-      { keys: ['p'], label: '打印预览' },
-      { keys: ['s'], label: '切换星标' },
-      { keys: ['Shift', 'I'], label: '标为已读' },
-      { keys: ['Shift', 'U'], label: '标为未读' },
-    ],
-  },
-  {
-    title: '写信',
-    items: [
-      { keys: ['Enter'], label: '补全联系人、转到下一栏或在正文换行' },
-      { keys: [IS_MAC ? '⌘' : 'Ctrl', 'Enter'], label: '发送邮件' },
-    ],
-  },
-  {
-    title: '其他',
-    items: [
-      { keys: [IS_MAC ? '⌘' : 'Ctrl', ','], label: '设置' },
-      { keys: ['c'], label: '写新邮件' },
-      { keys: ['?'], label: '打开本帮助' },
-    ],
-  },
-];
-
-/** 转义文本，避免主题或地址中的特殊字符破坏打印文档结构。 */
-function escapeHtml(value) {
-  return String(value ?? '').replace(
-    /[&<>"']/g,
-    (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]),
-  );
-}
-
-/** 生成打印文档：包含邮件头信息与正文，窄屏下同样流式适配。 */
-function buildPrintDocument(message) {
-  const from = joinAddresses(message.from);
-  const to = joinAddresses(message.to);
-  const cc = joinAddresses(message.cc);
-  const meta = [
-    from ? `<div><strong>发件人：</strong>${escapeHtml(from)}</div>` : '',
-    to ? `<div><strong>收件人：</strong>${escapeHtml(to)}</div>` : '',
-    cc ? `<div><strong>抄送：</strong>${escapeHtml(cc)}</div>` : '',
-    `<div><strong>时间：</strong>${escapeHtml(formatFullTime(message.date))}</div>`,
-  ].join('');
-  const body =
-    typeof message.html === 'string' && message.html.trim()
-      ? message.html
-      : `<pre>${escapeHtml(message.text || '（无正文）')}</pre>`;
-  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><base target="_blank">
-<title>${escapeHtml(displaySubject(message.subject))}</title>
-<style>
-@page{margin:14mm;}
-html,body{margin:0;padding:0;background:#fff;color:#111;}
-body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;font-size:13.5px;line-height:1.65;word-break:break-word;overflow-wrap:anywhere;}
-.print-head{padding-bottom:12px;margin-bottom:16px;border-bottom:1px solid #d9dde5;}
-.print-head h1{font-size:19px;line-height:1.4;margin:0 0 10px;}
-.print-meta{display:grid;gap:3px;font-size:12.5px;color:#333;}
-.print-meta strong{font-weight:600;color:#111;}
-img{max-width:100%!important;height:auto;}
-table{max-width:100%;border-collapse:collapse;}
-pre{white-space:pre-wrap;word-break:break-word;font-family:inherit;}
-a{color:#1a4f9c;}
-blockquote{margin:8px 0;padding-left:12px;border-left:3px solid #d6dbe5;color:#555;}
-@media screen{body{padding:18px 22px;}}
-@media (max-width:600px){
-  html,body{width:100%!important;overflow-x:hidden!important;}
-  table{width:100%!important;max-width:100%!important;}
-  td{word-break:break-word!important;overflow-wrap:anywhere!important;}
-}
-@media print{body{font-size:12pt;}}
-</style></head><body>
-<header class="print-head"><h1>${escapeHtml(displaySubject(message.subject))}</h1><div class="print-meta">${meta}</div></header>
-<main class="print-body">${body}</main>
-</body></html>`;
-}
-
-/** 打印预览弹窗：先确认排版，再调用浏览器打印对话框。 */
 function openPrintPreview(message) {
-  if (!message) return;
-  const overlay = document.createElement('div');
-  overlay.className = 'modal-overlay';
-
-  const modal = document.createElement('div');
-  modal.className = 'modal print-preview-modal';
-  modal.setAttribute('role', 'dialog');
-  modal.setAttribute('aria-modal', 'true');
-  modal.setAttribute('aria-label', '打印邮件');
-
-  const header = document.createElement('div');
-  header.className = 'modal-header';
-  const title = document.createElement('h2');
-  title.textContent = '打印邮件';
-  const close = makeButton('✕', 'modal-close', { ariaLabel: '关闭打印预览' });
-  header.append(title, close);
-
-  const body = document.createElement('div');
-  body.className = 'modal-body print-preview-body';
-  const frame = document.createElement('iframe');
-  frame.className = 'print-preview-frame';
-  frame.title = '打印预览';
-  frame.setAttribute('sandbox', 'allow-same-origin allow-modals allow-popups allow-popups-to-escape-sandbox');
-  frame.srcdoc = buildPrintDocument(message);
-  body.append(frame);
-
-  const footer = document.createElement('div');
-  footer.className = 'modal-footer';
-  const hint = document.createElement('span');
-  hint.className = 'form-status';
-  hint.textContent = '将使用浏览器打印对话框';
-  const cancel = makeButton('关闭', 'btn ghost');
-  const print = makeButton('打印', 'btn primary');
-  footer.append(hint, cancel, print);
-
-  modal.append(header, body, footer);
-  overlay.append(modal);
-  close.addEventListener('click', () => closeModal(overlay));
-  cancel.addEventListener('click', () => closeModal(overlay));
-  print.addEventListener('click', () => {
-    try {
-      const win = frame.contentWindow;
-      if (!win) throw new Error('预览尚未就绪');
-      win.focus();
-      win.print();
-    } catch (error) {
-      toast(`无法打开打印：${error.message}`, 'error');
-    }
-  });
-  showModal(overlay);
+  openPrintPreviewModal(message, { prefs, makeButton, showModal, closeModal, toast });
 }
 
-/** 展示键盘快捷键帮助弹窗；可通过右上角 ? 按钮或 ? 键打开。 */
 function openShortcutsHelp() {
-  const overlay = document.createElement('div');
-  overlay.className = 'modal-overlay';
-
-  const modal = document.createElement('div');
-  modal.className = 'modal narrow';
-  modal.setAttribute('role', 'dialog');
-  modal.setAttribute('aria-modal', 'true');
-  modal.setAttribute('aria-label', '键盘快捷键');
-
-  const header = document.createElement('div');
-  header.className = 'modal-header';
-  const heading = document.createElement('h2');
-  heading.textContent = '键盘快捷键';
-  const close = makeButton('✕', 'modal-close', { ariaLabel: '关闭快捷键帮助' });
-  header.append(heading, close);
-
-  const body = document.createElement('div');
-  body.className = 'modal-body';
-  for (const group of SHORTCUT_GROUPS) {
-    const section = document.createElement('section');
-    section.className = 'shortcut-section';
-    const title = document.createElement('h3');
-    title.textContent = group.title;
-    const list = document.createElement('dl');
-    list.className = 'shortcut-list';
-    for (const item of group.items) {
-      const row = document.createElement('div');
-      row.className = 'shortcut-row';
-      const keys = document.createElement('dt');
-      const visibleKeys = item.keys.filter(key => prefs.singleKeys || !Object.hasOwn(shortcuts, key));
-      if (!visibleKeys.length) continue;
-      visibleKeys.forEach((key, index) => {
-        if (index > 0) {
-          const separator = document.createElement('span');
-          separator.className = 'shortcut-sep';
-          separator.textContent = '/';
-          keys.append(separator);
-        }
-        const kbd = document.createElement('kbd');
-        kbd.textContent = prefs.keys[key] || key;
-        keys.append(kbd);
-      });
-      const label = document.createElement('dd');
-      label.textContent = item.label;
-      row.append(keys, label);
-      list.append(row);
-    }
-    section.append(title, list);
-    body.append(section);
-  }
-  const note = document.createElement('p');
-  note.className = 'shortcut-note';
-  note.textContent = '输入文字时，列表和阅读区的单键快捷键暂停生效。';
-  body.append(note);
-
-  modal.append(header, body);
-  overlay.append(modal);
-  close.addEventListener('click', () => closeModal(overlay));
-  showModal(overlay);
+  openShortcutsHelpModal({ isMac: IS_MAC, prefs, shortcuts, makeButton, showModal, closeModal });
 }
 
-function createExternalLink(label, href, className = '') {
-  const link = document.createElement('a');
-  link.href = href;
-  link.target = '_blank';
-  link.rel = 'noreferrer noopener';
-  link.textContent = label;
-  if (className) link.className = className;
-  return link;
-}
-
-function guideCode(text) {
-  const code = document.createElement('code');
-  code.className = 'guide-code';
-  code.textContent = text;
-  return code;
-}
-
-function guideStep(title, parts) {
-  const item = document.createElement('li');
-  const heading = document.createElement('span');
-  heading.className = 'guide-step-title';
-  heading.textContent = title;
-  const text = document.createElement('p');
-  text.className = 'guide-step-text';
-  for (const part of parts) {
-    text.append(typeof part === 'string' ? document.createTextNode(part) : part);
-  }
-  item.append(heading, text);
-  return item;
-}
-
-/** Gmail 配置详细教程：解决「应用专用密码」入口难找的问题。 */
 function openGmailGuide() {
-  const overlay = document.createElement('div');
-  overlay.className = 'modal-overlay';
-  const modal = document.createElement('div');
-  modal.className = 'modal wide';
-  modal.setAttribute('role', 'dialog');
-  modal.setAttribute('aria-modal', 'true');
-  modal.setAttribute('aria-label', 'Gmail 配置教程');
-
-  const header = document.createElement('div');
-  header.className = 'modal-header';
-  const heading = document.createElement('h2');
-  heading.textContent = 'Gmail 配置教程';
-  const close = makeButton('✕', 'modal-close', { ariaLabel: '关闭 Gmail 配置教程' });
-  header.append(heading, close);
-
-  const body = document.createElement('div');
-  body.className = 'modal-body guide-body';
-
-  const lead = document.createElement('p');
-  lead.className = 'guide-lead';
-  lead.textContent = '按下面 5 步操作即可连接 Gmail。最关键的是先开启两步验证，再生成 16 位应用专用密码。';
-  body.append(lead);
-
-  const steps = document.createElement('ol');
-  steps.className = 'guide-steps';
-  steps.append(
-    guideStep('1. 开启两步验证', [
-      '打开 ',
-      createExternalLink('Google 账号安全性', GMAIL_LINKS.security),
-      '，找到「两步验证」并按提示开启（可使用手机号或验证器）。只有开启后，「应用专用密码」入口才会出现。',
-    ]),
-    guideStep('2. 打开应用专用密码页面', [
-      '直接访问 ',
-      createExternalLink('应用专用密码', GMAIL_LINKS.appPasswords),
-      '。如果页面提示不可用或打不开：进入「安全性 → 两步验证」，向下滚动到页面最下方的「应用专用密码」。',
-    ]),
-    guideStep('3. 创建 16 位密码', [
-      '输入名称（例如 ',
-      guideCode('Mailite'),
-      '）并点击「创建」，复制显示的 16 位密码（显示为 4 组，例如 ',
-      guideCode('abcd efgh ijkl mnop'),
-      '）。密码只显示一次；填到轻邮时去掉空格，共 16 位。',
-    ]),
-    guideStep('4. 在 Gmail 中启用 IMAP', [
-      '打开 ',
-      createExternalLink('Gmail「转发和 POP/IMAP」设置', GMAIL_LINKS.imapSettings),
-      '，在「IMAP 访问」中选择「启用 IMAP」，并点击底部「保存更改」。',
-    ]),
-    guideStep('5. 回到轻邮填写', [
-      '邮箱地址填写完整 Gmail 地址；密码填写上一步复制的应用专用密码；服务器保持默认（imap.gmail.com:993 / smtp.gmail.com:465）。',
-    ]),
-  );
-  body.append(steps);
-
-  const note = document.createElement('div');
-  note.className = 'guide-note';
-  const noteTitle = document.createElement('h3');
-  noteTitle.textContent = '找不到「应用专用密码」？';
-  const reasons = document.createElement('ul');
-  for (const reason of [
-    '两步验证尚未开启（最常见原因）',
-    '公司或学校 Google Workspace 账号，管理员可能禁用了该功能',
-    '账号已加入「高级保护计划」，不支持应用专用密码',
-    '账号是受监督的儿童账号',
-    '页面要求重新验证身份，按提示重新输入 Google 密码即可',
-  ]) {
-    const item = document.createElement('li');
-    item.textContent = reason;
-    reasons.append(item);
-  }
-  note.append(noteTitle, reasons);
-  body.append(note);
-
-  const privacy = document.createElement('p');
-  privacy.className = 'guide-lead guide-privacy';
-  privacy.textContent =
-    '安全提示：应用专用密码等同于该邮箱的完整访问权限，只填写在本工具中；不再使用时可在同一页面撤销，修改 Google 主密码也会使其自动失效。';
-  body.append(privacy);
-
-  const footer = document.createElement('div');
-  footer.className = 'modal-footer';
-  const closeFooter = makeButton('关闭', 'btn ghost');
-  closeFooter.addEventListener('click', () => closeModal(overlay));
-  footer.append(
-    createExternalLink('打开应用专用密码页面', GMAIL_LINKS.appPasswords, 'btn primary'),
-    createExternalLink('打开 Gmail IMAP 设置', GMAIL_LINKS.imapSettings, 'btn ghost'),
-    closeFooter,
-  );
-
-  modal.append(header, body, footer);
-  overlay.append(modal);
-  close.addEventListener('click', () => closeModal(overlay));
-  showModal(overlay);
+  openGmailGuideModal({ makeButton, showModal, closeModal });
 }
 
 function confirmDialog({ title, message, confirmText = '确定', cancelText = '取消', danger = false }) {  return new Promise((resolve) => {
@@ -5635,7 +5485,9 @@ function confirmDialog({ title, message, confirmText = '确定', cancelText = '�
     const header = document.createElement('div');
     header.className = 'modal-header';
     const heading = document.createElement('h2');
+    heading.id = `confirm-title-${++fieldCounter}`;
     heading.textContent = title;
+    modal.setAttribute('aria-labelledby', heading.id);
     const close = makeButton('✕', 'modal-close', { ariaLabel: '关闭确认窗口' });
     header.append(heading, close);
 
@@ -5681,7 +5533,7 @@ function showModal(overlay, { onClose, canClose } = {}) {
     if (event.key !== 'Tab') return;
     const modal = overlay.querySelector('.modal') || overlay;
     const focusables = Array.from(
-      modal.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'),
+      modal.querySelectorAll('button, [href], input, select, textarea, summary, [tabindex]:not([tabindex="-1"])'),
     ).filter(node => node.tabIndex >= 0 && !node.disabled && !node.closest('[inert]') && node.getClientRects().length > 0);
     if (focusables.length === 0) return;
     const first = focusables[0];
@@ -5703,6 +5555,7 @@ function showModal(overlay, { onClose, canClose } = {}) {
   els.modalRoot.append(overlay);
   const returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   clearTimeout(seenTimer);
+  if (els.app) els.app.inert = true;
   modalStack.push({ overlay, onClose, canClose, returnFocus });
   // 优先聚焦第一个可输入字段，其次才退到按钮（关闭按钮不再抢占初始焦点）。
   const focusTarget =
@@ -5731,6 +5584,7 @@ function closeModal(overlay) {
   }
   const [entry] = modalStack.splice(index, 1);
   entry.overlay.remove();
+  if (!modalStack.length && els.app) els.app.inert = false;
   entry.onClose?.();
   if (!modalStack.length && waitingToRead === state.currentMessage && waitingToRead) scheduleSeen();
   restoreModalFocus(entry.returnFocus);
@@ -5742,6 +5596,7 @@ function dismissTopModal() {
   if (entry.canClose && !entry.canClose()) return true;
   modalStack.pop();
   entry.overlay.remove();
+  if (!modalStack.length && els.app) els.app.inert = false;
   entry.onClose?.();
   if (!modalStack.length && waitingToRead === state.currentMessage && waitingToRead) scheduleSeen();
   restoreModalFocus(entry.returnFocus);
@@ -5769,7 +5624,7 @@ function toast(message, type = 'info', { actionLabel = '', onAction = null, dura
         node.remove();
       } catch (error) {
         node.remove();
-        toast(`撤销失败：${error.message}`, 'error');
+        toast(`${actionLabel}失败：${error.message}`, 'error');
       }
     });
     node.append(action);
@@ -6154,6 +6009,7 @@ function applySettings(patch) {
   }
   if ('language' in patch) {
     localize(els.app);
+    updateConnectionPill();
     if (state.currentMessage) els.reader.querySelector('.reader-toolbar')?.replaceWith(createReaderToolbar(state.currentMessage));
     if (state.currentAccountId) {
       if (!els.listEmpty.hidden) renderMessages();
@@ -6246,9 +6102,11 @@ function showSettings() {
     lastSync: id => lastSync.has(id) ? new Date(lastSync.get(id)).toLocaleString() : '—',
     notify: () => notifyEnabled, supported: notificationSupported, toggleNotify: toggleNotifications,
     help: openShortcutsHelp,
-    clearContacts() {
+    async clearContacts() {
       try {
+        contactsCache.clear();
         for (const key of Object.keys(localStorage)) if (key.startsWith(CONTACT_PREFIX)) localStorage.removeItem(key);
+        await api.clearContacts().catch(() => {});
         toast('已清除最近联系人','success');
       } catch { toast('无法清除最近联系人','error'); }
     },

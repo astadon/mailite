@@ -1,7 +1,17 @@
 import { splitLinks } from './linkify.js';
 
 // 文字立即可读，图片按原有策略自动请求。缩放或图片到达时每帧最多测量一次。
-export function renderHtmlBody(container, html, fallbackText, { size = 16, dark = matchMedia('(prefers-color-scheme: dark)').matches } = {}) {
+export function renderHtmlBody(
+  container,
+  html,
+  fallbackText,
+  {
+    size = 16,
+    dark = matchMedia('(prefers-color-scheme: dark)').matches,
+    remote = true,
+    lang = 'zh',
+  } = {},
+) {
   const wrapper = document.createElement('div');
   wrapper.className = 'mail-html-frame';
   const iframe = document.createElement('iframe');
@@ -15,26 +25,39 @@ export function renderHtmlBody(container, html, fallbackText, { size = 16, dark 
   const controller = new AbortController();
   let observer;
   let frame = null;
+  let recolorTimer = null;
+  let suspended = false;
   const cleanup = () => {
     controller.abort();
     observer?.disconnect();
     if (frame != null) cancelAnimationFrame(frame);
+    if (recolorTimer != null) clearTimeout(recolorTimer);
   };
   try {
     const doc = iframe.contentDocument;
     if (!doc) throw new Error('无法创建邮件正文容器');
     doc.open();
-    doc.write(buildMailDocument(html, size, dark));
+    doc.write(buildMailDocument(html, size, dark, { remote, lang }));
     doc.close();
     // WebKit 禁止沙箱文档执行点击监听器。保留原生链接，由桌面导航代理处理。
     const scheme = matchMedia('(prefers-color-scheme: dark)');
     const originals = new Map();
     const recolor = () => {
+      recolorTimer = null;
+      if (controller.signal.aborted || suspended || !iframe.isConnected || !doc.body) return;
       for (const [node, [color, priority]] of originals) node.style.setProperty('color', color, priority);
       originals.clear();
       if (dark ?? scheme.matches) applyMailSurfaceTheme(doc, originals);
     };
-    if (dark === null) scheme.addEventListener('change', recolor, { signal: controller.signal });
+    const scheduleRecolor = (immediate = false) => {
+      if (recolorTimer != null) {
+        clearTimeout(recolorTimer);
+        recolorTimer = null;
+      }
+      if (immediate) recolor();
+      else recolorTimer = setTimeout(recolor, 140);
+    };
+    if (dark === null) scheme.addEventListener('change', () => scheduleRecolor(true), { signal: controller.signal });
     let fittedTables = [];
     let lastWidth = 0;
     let lastHeight = 0;
@@ -78,12 +101,12 @@ export function renderHtmlBody(container, html, fallbackText, { size = 16, dark 
           }
         }
       }
-      if (width !== lastWidth) recolor();
+      if (width !== lastWidth) scheduleRecolor(lastWidth === 0);
       lastHeight = height;
       lastWidth = width;
     };
     const schedule = () => {
-      if (frame == null && !controller.signal.aborted) frame = requestAnimationFrame(resize);
+      if (!suspended && frame == null && !controller.signal.aborted) frame = requestAnimationFrame(resize);
     };
     const settle = event => {
       const image = event.target;
@@ -102,6 +125,7 @@ export function renderHtmlBody(container, html, fallbackText, { size = 16, dark 
     wrapper.classList.add('is-ready');
     if (typeof ResizeObserver === 'function') {
       observer = new ResizeObserver(entries => {
+        if (suspended) return;
         // iframe 的高度由这里写入，只有栏宽或正文自身变化才需要再测量。
         if (entries.some(entry => entry.target === doc.body ||
             Math.round(entry.contentRect.width) !== lastWidth)) schedule();
@@ -111,6 +135,25 @@ export function renderHtmlBody(container, html, fallbackText, { size = 16, dark 
     } else {
       window.addEventListener('resize', schedule, { signal: controller.signal });
     }
+    cleanup.setSuspended = (next) => {
+      suspended = !!next;
+      if (!observer) return;
+      if (suspended) {
+        observer.disconnect();
+        if (frame != null) {
+          cancelAnimationFrame(frame);
+          frame = null;
+        }
+        if (recolorTimer != null) {
+          clearTimeout(recolorTimer);
+          recolorTimer = null;
+        }
+      } else if (!controller.signal.aborted && doc.body && iframe.isConnected) {
+        observer.observe(doc.body);
+        observer.observe(iframe);
+        schedule();
+      }
+    };
     return cleanup;
   } catch {
     cleanup();
@@ -125,6 +168,13 @@ export function renderHtmlBody(container, html, fallbackText, { size = 16, dark 
     }
     return null;
   }
+}
+
+function hasDirectText(node) {
+  for (let child = node.firstChild; child; child = child.nextSibling) {
+    if (child.nodeType === 3 && child.data.trim()) return true;
+  }
+  return false;
 }
 
 // 逐层合成实际底色。显式指定深灰文字的通知和白底卡片可以出现在同一封信中。
@@ -142,7 +192,7 @@ function applyMailSurfaceTheme(doc, originals) {
     const surface = bg?.a ? blend(bg, parent) : parent;
     backgrounds.set(node, surface);
     if (inherited.has(node.parentElement)) inherited.add(node);
-    if (![...node.childNodes].some(child => child.nodeType === 3 && child.data.trim())) continue;
+    if (!hasDirectText(node)) continue;
     const fg = parseRgbaColor(css.color);
     if (!fg?.a) continue;
     const base = relativeLuminance(surface);
@@ -175,7 +225,13 @@ function blend(front, back) {
 function parseRgbaColor(value) {
   const match = String(value || '').match(/^rgba?\(([^)]+)\)$/);
   if (!match) return null;
-  const parts = match[1].split(',').map((item) => Number.parseFloat(item));
+  const raw = match[1].trim();
+  const parts = raw.includes(',')
+    ? raw.split(',').map((item) => Number.parseFloat(item))
+    : raw.replace('/', ' ').trim().split(/\s+/).map((item) => {
+        const num = Number.parseFloat(item);
+        return item.endsWith('%') ? num / 100 : num;
+      });
   if (parts.length < 3 || parts.some((item) => Number.isNaN(item))) return null;
   return { r: parts[0], g: parts[1], b: parts[2], a: parts.length > 3 ? parts[3] : 1 };
 }
@@ -207,8 +263,11 @@ export function renderPlainTextBody(container, text) {
   container.append(pre);
 }
 
-function buildMailDocument(html, size, dark) {
-  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><style>
+function buildMailDocument(html, size, dark, { remote = true, lang = 'zh' } = {}) {
+  const imgSrc = remote ? 'data: https: http:' : 'data:';
+  const csp = `default-src 'none'; script-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; style-src 'unsafe-inline'; img-src ${imgSrc};`;
+  const docLang = lang === 'en' ? 'en' : 'zh-CN';
+  return `<!doctype html><html lang="${docLang}"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><style>
 html,body{margin:0;padding:0;background:transparent;}
 /* 纵向滚动由外层阅读区负责，避免内层滚动条反复改变换行宽度。 */
 html,body{height:auto!important;min-height:0!important;}

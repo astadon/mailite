@@ -129,5 +129,5 @@ export function createAttachmentPicker(overlay, modal, { attachmentKind, createP
     if (canDrop(event)) addFiles(event.dataTransfer.files);
   });
   update();
-  return { picker, files };
+  return { picker, files, addFiles };
 }

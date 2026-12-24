@@ -118,11 +118,27 @@ async function performRequest(path, { method = 'GET', body, signal, retry = true
 
 export const api = {
   /** 全局偏好设置（新邮件系统通知开关等） */
-  networkStats: () => request('/api/network/stats', { protectedRead: true }),
+  networkStats: (signal) => request('/api/network/stats', { protectedRead: true, signal }),
   resetNetwork: () => request('/api/network/reset', { method: 'POST' }),
   localMail: (params, signal) => request('/api/cache?' + new URLSearchParams(params), { protectedRead: true, signal }),
   clearLocalMail: id => request('/api/cache' + (id ? '?id=' + encodeURIComponent(id) : ''), { method: 'DELETE' }),
-  settingsInfo: () => request('/api/settings/info', { protectedRead: true }),
+  getContacts: id => request('/api/contacts' + (id ? '?id=' + encodeURIComponent(id) : ''), { protectedRead: true }),
+  saveContacts: (accountId, contacts) => request('/api/contacts', { method: 'PUT', body: { accountId, contacts } }),
+  clearContacts: id => request('/api/contacts' + (id ? '?id=' + encodeURIComponent(id) : ''), { method: 'DELETE' }),
+  getDraft: (id, key, signal) => {
+    const query = new URLSearchParams();
+    if (id) query.set('id', id);
+    if (key) query.set('key', key);
+    return request('/api/drafts' + (query.size ? '?' + query : ''), { protectedRead: true, signal });
+  },
+  saveDraft: (accountId, key, draft) => request('/api/drafts', { method: 'PUT', body: { accountId, key, draft } }),
+  deleteDraft: (id, key) => {
+    const query = new URLSearchParams();
+    if (id) query.set('id', id);
+    if (key) query.set('key', key);
+    return request('/api/drafts' + (query.size ? '?' + query : ''), { method: 'DELETE' });
+  },
+  settingsInfo: (signal) => request('/api/settings/info', { protectedRead: true, signal }),
   getPreferences: () => request('/api/preferences'),
 
   /** 更新全局偏好设置 */
@@ -308,13 +324,24 @@ export async function watchInboxes(signal, receive, disconnected) {
       if (!response.ok) throw new ApiError('无法监听收件箱', response.status);
       reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
       let pending = '';
+      const emitLine = (line) => {
+        if (!line || signal.aborted) return;
+        try {
+          receive(JSON.parse(line));
+        } catch {
+          // 单条消息解析或回调异常不应打断实时流连接。
+        }
+      };
       while (!signal.aborted) {
         const { value, done } = await reader.read();
-        if (done) break;
+        if (done) {
+          emitLine(pending.trim());
+          break;
+        }
         retry = 1000;
         const lines = (pending + value).split('\n');
         pending = lines.pop();
-        for (const line of lines) if (line && !signal.aborted) receive(JSON.parse(line));
+        for (const line of lines) emitLine(line);
       }
     } catch {
       // 服务重启或网络中断时仍由定时刷新兜底。
@@ -323,13 +350,14 @@ export async function watchInboxes(signal, receive, disconnected) {
       await reader?.cancel().catch(() => {});
     }
     if (signal.aborted) return;
+    const jittered = Math.round(retry * (0.75 + Math.random() * 0.5));
     await new Promise(resolve => {
       const finish = () => {
         clearTimeout(timer);
         signal.removeEventListener('abort', finish);
         resolve();
       };
-      const timer = setTimeout(finish, retry);
+      const timer = setTimeout(finish, jittered);
       signal.addEventListener('abort', finish, { once: true });
     });
     retry = Math.min(30000, retry * 2);

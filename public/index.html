@@ -51,9 +51,13 @@
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h18M3 12h18M3 19h18"/></svg>
         </button>
         <div class="brand">
-          <img class="brand-mark" src="/mailite-icon.svg" width="32" height="32" alt="" />
+          <img class="brand-mark" src="/mailite-icon.svg" width="30" height="30" alt="" />
           <span class="brand-name">轻邮</span>
           <span class="brand-sub">Mailite</span>
+          <span class="connection-pill" id="connection-pill" role="status" aria-live="polite" hidden>
+            <span class="connection-dot" aria-hidden="true"></span>
+            <span class="connection-label">实时监听</span>
+          </span>
         </div>
         <div class="search-wrap">
           <div class="search-field">
@@ -114,7 +118,7 @@
 
         <aside class="sidebar" id="sidebar" aria-label="账户与文件夹">
           <div class="sidebar-content">
-            <section class="sidebar-section">
+            <section class="sidebar-section accounts-section">
               <div class="section-head">
                 <h2>账户</h2>
                 <button class="mini-btn" type="button" data-action="open-add-account" aria-label="添加账户"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>添加</button>
@@ -256,6 +260,7 @@
               </div>
             </div>
           </div>
+          <div class="offline-banner" id="offline-banner" role="status" aria-live="polite" hidden>当前处于离线状态，仅可查看已缓存邮件</div>
           <div class="list-status" id="list-status" hidden></div>
           <ul class="message-list" id="message-list" aria-label="邮件"></ul>
           <div class="state-box" id="list-empty" hidden></div>
@@ -265,7 +270,7 @@
           </footer>
         </main>
 
-        <section class="reader-pane" id="reader-pane" aria-label="邮件阅读区" aria-live="polite">
+        <section class="reader-pane" id="reader-pane" aria-label="邮件阅读区">
           <div class="reader" id="reader">
             <div class="reader-placeholder">
               <span class="placeholder-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5h14q2 0 2 2v10q0 2-2 2H5q-2 0-2-2V7q0-2 2-2ZM3 7l9 6 9-6"/></svg></span>
@@ -278,6 +283,7 @@
         <section class="onboarding" id="onboarding" hidden aria-label="开始使用">
           <div class="onboarding-inner">
             <div class="onboarding-hero">
+              <img class="onboarding-brand" src="/mailite-icon.svg" width="52" height="52" alt="" />
               <h1>欢迎使用轻邮 Mailite</h1>
               <p>连接 QQ 邮箱、Gmail、网易 163 或 126 邮箱，在本地安全地收发邮件。凭据仅加密保存在本机。</p>
             </div>
@@ -285,7 +291,10 @@
               <article class="provider-card">
                 <div class="provider-card-head">
                   <span class="provider-logo qq">QQ</span>
-                  <h3>QQ 邮箱</h3>
+                  <div class="provider-title">
+                    <h3>QQ 邮箱</h3>
+                    <span class="provider-meta">imap.qq.com · SSL</span>
+                  </div>
                 </div>
                 <ol class="provider-steps">
                   <li>登录 QQ 邮箱网页版，进入「设置 → 账户」。</li>
@@ -301,7 +310,10 @@
               <article class="provider-card">
                 <div class="provider-card-head">
                   <span class="provider-logo gmail">G</span>
-                  <h3>Gmail</h3>
+                  <div class="provider-title">
+                    <h3>Gmail</h3>
+                    <span class="provider-meta">默认走系统代理</span>
+                  </div>
                 </div>
                 <ol class="provider-steps">
                   <li>
@@ -332,7 +344,10 @@
               <article class="provider-card">
                 <div class="provider-card-head">
                   <span class="provider-logo netease">163</span>
-                  <h3>网易 163 邮箱</h3>
+                  <div class="provider-title">
+                    <h3>网易 163 邮箱</h3>
+                    <span class="provider-meta">imap.163.com · SSL</span>
+                  </div>
                 </div>
                 <ol class="provider-steps">
                   <li>登录 <a href="https://mail.163.com/" target="_blank" rel="noopener noreferrer">网易 163 邮箱网页版</a>，进入「设置 → POP3/SMTP/IMAP」。</li>
@@ -346,7 +361,10 @@
               <article class="provider-card">
                 <div class="provider-card-head">
                   <span class="provider-logo netease">126</span>
-                  <h3>网易 126 邮箱</h3>
+                  <div class="provider-title">
+                    <h3>网易 126 邮箱</h3>
+                    <span class="provider-meta">imap.126.com · SSL</span>
+                  </div>
                 </div>
                 <ol class="provider-steps">
                   <li>登录 <a href="https://mail.126.com/" target="_blank" rel="noopener noreferrer">网易 126 邮箱网页版</a>，进入「设置 → POP3/SMTP/IMAP」。</li>
@@ -360,6 +378,10 @@
             </div>
             <div class="onboarding-foot">
               <button class="btn ghost" type="button" data-action="open-add-account" data-provider="custom">添加自定义账户</button>
+              <p class="onboarding-trust">
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+                <span>AES-256-GCM 本地加密 · 直连邮箱服务商 · 无云端中转</span>
+              </p>
               <p class="hint">支持任意开启 IMAP/SMTP 的邮箱服务商。所有凭据仅保存在本机数据目录中。</p>
             </div>
           </div>

@@ -6,14 +6,16 @@ mod native_mail;
 mod updates;
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 #[cfg(debug_assertions)]
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tauri::{Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
+#[cfg(target_os = "macos")]
+use tauri::RunEvent;
+use tauri::{Manager, State, WebviewUrl, WebviewWindowBuilder};
 
 use config::{ConfigStore, PublicAccount};
 
@@ -22,6 +24,7 @@ struct AppState {
 }
 
 struct ServerState {
+    #[cfg(target_os = "macos")]
     port: u16,
     _gateway: Gateway,
 }
@@ -43,14 +46,6 @@ fn list_accounts(state: State<'_, AppState>) -> Result<Vec<PublicAccount>, Strin
         .lock()
         .map_err(|_| "配置状态不可用，请重启应用。".to_string())?;
     Ok(store.list_public_accounts())
-}
-
-/// 选择一个空闲的回环端口，避免与已运行的 `npm start` 冲突。
-fn pick_port() -> u16 {
-    TcpListener::bind(("127.0.0.1", 0))
-        .and_then(|listener| listener.local_addr())
-        .map(|address| address.port())
-        .unwrap_or(3789)
 }
 
 /// 通过健康检查确认本地服务已就绪，避免窗口先于服务打开出现连接失败。
@@ -113,12 +108,13 @@ fn open_external(app: &tauri::AppHandle, url: &tauri::Url) {
     let url = url.to_string();
     std::thread::spawn(move || {
         #[cfg(target_os = "macos")]
-        let opener = "/usr/bin/open";
+        let result = Command::new("/usr/bin/open").arg(&url).status();
         #[cfg(target_os = "windows")]
-        let opener = "explorer.exe";
+        let result = Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", &url])
+            .status();
         #[cfg(all(unix, not(target_os = "macos")))]
-        let opener = "xdg-open";
-        let result = Command::new(opener).arg(&url).status();
+        let result = Command::new("xdg-open").arg(&url).status();
         if !matches!(result, Ok(status) if status.success()) {
             if let Some(window) = app.get_webview_window("main") {
                 if let Ok(value) = serde_json::to_string(&url) {
@@ -137,7 +133,7 @@ fn create_main_window(app: &tauri::AppHandle, port: u16) -> Result<(), String> {
     let navigation_app = app.clone();
     let popup_app = app.clone();
     WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
-        .title("轻邮 Mailite · Rust")
+        .title("轻邮 Mailite")
         .inner_size(1280.0, 820.0)
         .min_inner_size(960.0, 640.0)
         // 让 WebView 将文件拖放交给页面处理，写信窗口才能收到原始文件。
@@ -167,12 +163,9 @@ pub fn run() {
         let requested: u16 = args.next().unwrap().parse().expect("端口无效");
         let public = PathBuf::from(args.next().expect("缺少前端资源路径"));
         let store = Arc::new(Mutex::new(ConfigStore::open(None).expect("配置初始化失败")));
-        let port = if TcpListener::bind(("127.0.0.1", requested)).is_ok() {
-            requested
-        } else {
-            pick_port()
-        };
-        let _gateway = native::start(port, public, store).expect("启动 Rust 服务失败");
+        let (_gateway, port) = native::start(requested, public.clone(), store.clone())
+            .or_else(|_| native::start(0, public, store))
+            .expect("启动 Rust 服务失败");
         assert!(wait_until_ready(port));
         println!("轻邮 Mailite 已启动：http://127.0.0.1:{port}");
         loop {
@@ -197,7 +190,11 @@ pub fn run() {
             updates::install_update
         ])
         .setup(|app| {
-            let port = pick_port();
+            #[cfg(debug_assertions)]
+            let public = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../public");
+            #[cfg(not(debug_assertions))]
+            let public = app.path().resource_dir()?.join("public");
+            let (gateway, port) = native::start(0, public, app.state::<AppState>().store.clone())?;
             // The WebView runs on a random loopback port. Grant only this origin our commands.
             let capability = serde_json::json!({
                 "identifier": "mailite-loopback",
@@ -208,15 +205,11 @@ pub fn run() {
             })
             .to_string();
             app.add_capability(capability.as_str())?;
-            #[cfg(debug_assertions)]
-            let public = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../public");
-            #[cfg(not(debug_assertions))]
-            let public = app.path().resource_dir()?.join("public");
-            let gateway = native::start(port, public, app.state::<AppState>().store.clone())?;
             if !wait_until_ready(port) {
                 return Err("本地服务启动超时。".into());
             }
             app.manage(ServerState {
+                #[cfg(target_os = "macos")]
                 port,
                 _gateway: gateway,
             });
@@ -226,25 +219,27 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("启动轻邮桌面端失败");
 
-    app.run(|app_handle, event| match event {
-        #[cfg(target_os = "macos")]
-        RunEvent::Reopen {
-            has_visible_windows,
+    #[cfg(target_os = "macos")]
+    app.run(|app_handle, event| {
+        let RunEvent::Reopen {
+            has_visible_windows: false,
             ..
-        } => {
-            if !has_visible_windows {
-                if let Some(state) = app_handle.try_state::<ServerState>() {
-                    if let Some(window) = app_handle.get_webview_window("main") {
-                        let _ = window.show();
-                        let _ = window.set_focus();
-                    } else {
-                        let _ = create_main_window(app_handle, state.port);
-                    }
-                }
-            }
+        } = event
+        else {
+            return;
+        };
+        let Some(state) = app_handle.try_state::<ServerState>() else {
+            return;
+        };
+        if let Some(window) = app_handle.get_webview_window("main") {
+            let _ = window.show();
+            let _ = window.set_focus();
+        } else {
+            let _ = create_main_window(app_handle, state.port);
         }
-        _ => {}
     });
+    #[cfg(not(target_os = "macos"))]
+    app.run(|_, _| {});
 }
 
 #[cfg(test)]

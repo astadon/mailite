@@ -24,6 +24,8 @@ pub fn check(path: &str, method: &Method) -> Result<(), StatusCode> {
         ["accounts"] => matches!(*method, Method::GET | Method::POST),
         ["accounts", _] => matches!(*method, Method::PUT | Method::DELETE),
         ["cache"] => matches!(*method, Method::GET | Method::DELETE),
+        ["contacts"] => matches!(*method, Method::GET | Method::PUT | Method::DELETE),
+        ["drafts"] => matches!(*method, Method::GET | Method::PUT | Method::DELETE),
         ["preferences"] => matches!(*method, Method::GET | Method::PUT),
         _ => return Err(StatusCode::NOT_FOUND),
     };

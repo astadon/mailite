@@ -1,4 +1,5 @@
 import { defaults, shortcuts, validateSettings } from './preferences.js';
+import { SHORTCUT_EN_LABELS } from './interface-language.js';
 import { api } from './api.js';
 
 const sections = [
@@ -75,6 +76,11 @@ export function openSettings(ctx) {
   overlay.append(dialog);
   let group;
   let seq = 0;
+  let tabController = null;
+  function abortTabRequests() {
+    tabController?.abort();
+    tabController = null;
+  }
   function change(key, value, repaint = false) {
     const current = ++seq;
     try { validateSettings({[key]:value}); }
@@ -211,6 +217,12 @@ export function openSettings(ctx) {
     btn.disabled = false;
   }
   function render(keep = false) {
+    abortTabRequests();
+    tabController = new AbortController();
+    const { signal } = tabController;
+    const focused = keep && panel.contains(document.activeElement) ? document.activeElement : null;
+    const focusName = focused?.getAttribute?.('name') || '';
+    const focusId = focused?.id || '';
     const scroll = keep ? panel.scrollTop : 0;
     title.textContent = tr('设置|Settings');
     close.setAttribute('aria-label',tr('关闭设置|Close settings'));
@@ -374,7 +386,7 @@ export function openSettings(ctx) {
         field('prefetch','空闲时预加载正文|Preload messages when idle');
         field('diskCache','加密本地缓存|Encrypted local cache',{0:off,...options([100,250,500,1024],' MB')});
         block('连接诊断|Diagnostics');
-        const stats = api.networkStats().catch(() => ({}));
+        const stats = api.networkStats(signal).catch(() => ({}));
         action('收信连接|Incoming connections','重新连接|Reconnect',async () => {
           await ctx.reconnect();
           if (dialog.isConnected) render(true);
@@ -389,6 +401,7 @@ export function openSettings(ctx) {
           const reads = ctx.readStats(a.id);
           group.append(details);
           stats.then(data => {
+            if (signal.aborted || !details.isConnected) return;
             const connection = data[a.id];
             const parts = [];
             if (connection?.route) {
@@ -416,12 +429,12 @@ export function openSettings(ctx) {
         block('本机数据|Local data');
         const location = el('code','','…');
         row('存储位置|Location',location);
-        api.settingsInfo().then(info=>location.textContent=info.dataDir).catch(()=>location.textContent='—');
+        api.settingsInfo(signal).then(info=>{ if (!signal.aborted && location.isConnected) location.textContent=info.dataDir; }).catch(()=>{ if (!signal.aborted && location.isConnected) location.textContent='—'; });
         const used = el('span','','…');
         row('本地邮件缓存|Local mail cache',used);
-        api.localMail({}).then(info => {
-          used.textContent = ((info.bytes || 0) / 1048576).toFixed(1) + ' MB';
-        }).catch(() => used.textContent = '—');
+        api.localMail({}, signal).then(info => {
+          if (!signal.aborted && used.isConnected) used.textContent = ((info.bytes || 0) / 1048576).toFixed(1) + ' MB';
+        }).catch(() => { if (!signal.aborted && used.isConnected) used.textContent = '—'; });
         action('邮件缓存|Mail cache','清除|Clear',async()=>{await ctx.clearCache();render(true);},ctx.cacheSize());
         for (const account of accounts()) {
           action(account.email,'清除缓存|Clear cache',async()=>{await ctx.clearCache(account.id);render(true);});
@@ -445,7 +458,7 @@ export function openSettings(ctx) {
           input.maxLength=1;
           input.value=p.keys[key] || key;
           input.onchange = ()=>change('keys',{...p.keys,[key]:input.value.toLowerCase()});
-          row(p.language === 'en' ? ['Search','Compose','Next','Previous','Back','Reply','Reply all','Forward','Print','Star','Help'][Object.keys(shortcuts).indexOf(key)] : label,input);
+          row(p.language === 'en' ? (SHORTCUT_EN_LABELS[key] || label) : label, input);
         }
         break;
       case 9: {
@@ -459,7 +472,7 @@ export function openSettings(ctx) {
         panel.append(brand);
         const version = el('strong','','Mailite');
         brand.append(version);
-        api.settingsInfo().then(info=>version.textContent='Mailite  v'+info.version).catch(()=>{});
+        api.settingsInfo(signal).then(info=>{ if (!signal.aborted && version.isConnected) version.textContent='Mailite  v'+info.version; }).catch(()=>{});
         if (ctx.updates) {
           block('软件更新|Software updates');
           const check = action('更新状态|Update status','检查更新|Check for updates',()=>{},' ');
@@ -495,25 +508,59 @@ export function openSettings(ctx) {
     }
     ctx.updates?.paint();
     panel.scrollTop = scroll;
+    if (keep && (focusName || focusId)) {
+      const target = (focusId && panel.querySelector(`#${CSS.escape(focusId)}`))
+        || (focusName && panel.querySelector(`[name="${CSS.escape(focusName)}"]`));
+      if (target instanceof HTMLElement) target.focus({ preventScroll: true });
+    }
   }
   render();
-  ctx.show(overlay, { canClose: () => {
-    if (dialog.contains(document.activeElement)) document.activeElement.blur();
-    return true;
-  } });
+  ctx.show(overlay, {
+    canClose: () => {
+      if (dialog.contains(document.activeElement)) document.activeElement.blur();
+      return true;
+    },
+    onClose: abortTabRequests,
+  });
 }
 
 export function installDividers(save) {
   const workspace = document.querySelector('.workspace');
-  for (const [name, selector, min, max] of [['sidebar','.sidebar',180,420],['list','.list-pane',260,680]]) {
+  for (const [name, selector, min, max, label] of [
+    ['sidebar', '.sidebar', 180, 420, '调整侧栏宽度'],
+    ['list', '.list-pane', 260, 680, '调整邮件列表宽度'],
+  ]) {
     const pane = workspace.querySelector(selector);
-    const bar = el('div','pane-divider divider-'+name);
+    const bar = el('div', 'pane-divider divider-' + name);
+    bar.setAttribute('role', 'separator');
+    bar.setAttribute('aria-orientation', 'vertical');
+    bar.setAttribute('aria-label', label);
+    bar.setAttribute('aria-valuemin', String(min));
+    bar.setAttribute('aria-valuemax', String(max));
+    bar.tabIndex = 0;
     workspace.append(bar);
-    const update = () => { bar.style.left = pane.offsetLeft + pane.offsetWidth + 'px'; };
+    const update = () => {
+      bar.style.left = pane.offsetLeft + pane.offsetWidth + 'px';
+      bar.setAttribute('aria-valuenow', String(Math.round(pane.offsetWidth)));
+    };
     const observer = new ResizeObserver(update);
     observer.observe(pane);
     observer.observe(workspace.querySelector('.sidebar'));
-    bar.ondblclick = () => save({[name]:0});
+    bar.ondblclick = () => save({ [name]: 0 });
+    bar.onkeydown = event => {
+      if (event.key === 'Home') {
+        event.preventDefault();
+        document.documentElement.style.removeProperty('--' + name + '-width');
+        save({ [name]: 0 });
+        return;
+      }
+      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+      event.preventDefault();
+      const delta = event.key === 'ArrowRight' ? 16 : -16;
+      const width = Math.round(Math.max(min, Math.min(max, pane.offsetWidth + delta)));
+      document.documentElement.style.setProperty('--' + name + '-width', width + 'px');
+      save({ [name]: width });
+    };
     bar.onpointerdown = event => {
       if (event.button !== 0) return;
       event.preventDefault();

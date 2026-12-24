@@ -1,9 +1,51 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use mail_parser::{
     decoders::{base64::base64_decode, quoted_printable::quoted_printable_decode},
-    Address, Encoding, MessageParser, MimeHeaders, PartType,
+    Address, Encoding, HeaderValue, MessageParser, MimeHeaders, PartType,
 };
 use serde_json::{json, Value};
+
+fn format_message_id(raw: &str) -> Option<String> {
+    let clean = raw
+        .trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim();
+    if clean.is_empty()
+        || clean.len() > 512
+        || !clean.contains('@')
+        || clean
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>'))
+    {
+        return None;
+    }
+    Some(format!("<{clean}>"))
+}
+
+fn extract_references(value: &HeaderValue<'_>) -> Vec<String> {
+    let mut out = Vec::new();
+    match value {
+        HeaderValue::Text(s) => {
+            for token in s.split_whitespace() {
+                if let Some(id) = format_message_id(token) {
+                    out.push(id);
+                }
+            }
+        }
+        HeaderValue::TextList(list) => {
+            for entry in list {
+                for token in entry.split_whitespace() {
+                    if let Some(id) = format_message_id(token) {
+                        out.push(id);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
 
 fn addresses(input: Option<&Address<'_>>) -> Value {
     let values: Vec<_> = input.into_iter().flat_map(|a| a.iter())
@@ -65,9 +107,11 @@ pub fn parse(raw: &[u8], requested: Option<usize>) -> Option<Value> {
         })
         .collect::<Vec<_>>()
         .join("\n");
+    let message_id = msg.message_id().and_then(format_message_id);
+    let references = extract_references(msg.references());
     Some(
         json!({"subject":msg.subject(),"from":addresses(msg.from()),"to":addresses(msg.to()),"cc":addresses(msg.cc()),
-        "date":msg.date().map(|d|d.to_rfc3339()),"html":html,"text":text,"attachments":files}),
+        "date":msg.date().map(|d|d.to_rfc3339()),"messageId":message_id,"references":references,"html":html,"text":text,"attachments":files}),
     )
 }
 
@@ -82,6 +126,7 @@ fn non_utf8_attachment_is_not_transcoded() {
 
 fn safe_css(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
+    let compact: String = lower.chars().filter(|c| !c.is_ascii_whitespace()).collect();
     ![
         "url",
         "@import",
@@ -97,7 +142,7 @@ fn safe_css(s: &str) -> bool {
         ">",
     ]
     .iter()
-    .any(|bad| lower.contains(bad))
+    .any(|bad| lower.contains(bad) || compact.contains(bad))
 }
 pub fn clean(msg: &mut Value, remote: bool) {
     use std::{
@@ -125,7 +170,10 @@ pub fn clean(msg: &mut Value, remote: bool) {
                         ty,
                         "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp"
                     ) {
-                        cid.insert(format!("cid:{id}"), format!("data:{ty};base64,{b}"));
+                        cid.insert(
+                            format!("cid:{}", id.to_ascii_lowercase()),
+                            format!("data:{ty};base64,{b}"),
+                        );
                     }
                 }
             }
@@ -166,7 +214,7 @@ pub fn clean(msg: &mut Value, remote: bool) {
                 {
                     None
                 }
-                "src" if lower.starts_with("cid:") => cid.get(v).cloned().map(Cow::Owned),
+                "src" if lower.starts_with("cid:") => cid.get(&lower).cloned().map(Cow::Owned),
                 "src" if lower.starts_with("https://") || lower.starts_with("http://") => {
                     if remote {
                         Some(Cow::Borrowed(v))
@@ -211,7 +259,7 @@ pub fn clean(msg: &mut Value, remote: bool) {
 }
 #[test]
 fn html_privacy() {
-    let mut v = json!({"text":"","html":r#"<style>.a{color:red}</style><script>bad()</script><img src="cid:x"><img src="https://example.com/t"><a href="javascript:bad()">bad</a><a href="https://example.com/?a=1">ok</a><div style="background:url(https://example.com/t)">text</div>"#,"attachments":[{"contentId":"x","base64":"AQID","contentType":"image/png"}]});
+    let mut v = json!({"text":"","html":r#"<style>.a{color:red}</style><style>.bad{position : fixed}</style><script>bad()</script><img src="CID:X"><img src="https://example.com/t"><a href="javascript:bad()">bad</a><a href="https://example.com/?a=1">ok</a><div style="background:url(https://example.com/t)">text</div><div style="position : fixed">x</div>"#,"attachments":[{"contentId":"x","base64":"AQID","contentType":"image/png"}]});
     clean(&mut v, false);
     let html = v["html"].as_str().unwrap();
     assert!(
@@ -220,6 +268,26 @@ fn html_privacy() {
             && html.contains("https://example.com/?a=1"),
         "{html}"
     );
-    assert!(!html.contains("script") && !html.contains("example.com/t"));
+    assert!(
+        !html.contains("script") && !html.contains("example.com/t") && !html.contains("position"),
+        "{html}"
+    );
     assert_eq!(v["blockedRemoteImages"], 1);
+}
+
+#[test]
+fn extracts_threading_headers() {
+    let raw = concat!(
+        "Message-ID: <msg-2@example.com>\r\n",
+        "References: <msg-0@example.com> <msg-1@example.com>\r\n",
+        "Subject: Re: Thread\r\n",
+        "\r\n",
+        "body"
+    );
+    let data = parse(raw.as_bytes(), None).unwrap();
+    assert_eq!(data["messageId"], "<msg-2@example.com>");
+    assert_eq!(
+        data["references"],
+        json!(["<msg-0@example.com>", "<msg-1@example.com>"])
+    );
 }

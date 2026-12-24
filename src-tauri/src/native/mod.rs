@@ -43,6 +43,7 @@ struct Service {
     stats: Mutex<Value>,
     pool: Mutex<HashMap<(String, pool::Lane), pool::Connection>>,
     directories: Mutex<HashMap<String, messages::Directory>>,
+    inbox: inbox::InboxHub,
     csrf: String,
     cache: Mutex<Option<cache::Cache>>,
 }
@@ -136,7 +137,12 @@ async fn route(s: Arc<Service>, req: Request) -> Response {
     if (method != Method::GET
         || matches!(
             path,
-            "/api/cache" | "/api/settings/info" | "/api/network/stats" | "/api/inbox-events"
+            "/api/cache"
+                | "/api/contacts"
+                | "/api/drafts"
+                | "/api/settings/info"
+                | "/api/network/stats"
+                | "/api/inbox-events"
         ))
         && !matches_token(req.headers(), "x-csrf-token", &s.csrf)
     {
@@ -187,7 +193,7 @@ impl Drop for Gateway {
         }
     }
 }
-pub fn start(port: u16, public: PathBuf, store: Store) -> Result<Gateway, String> {
+pub fn start(port: u16, public: PathBuf, store: Store) -> Result<(Gateway, u16), String> {
     let config = store.lock().map_err(|_| "配置不可用")?;
     let data = config.data_dir().to_owned();
     let mut cache = cache::Cache::open(&data).map_err(|_| "打开缓存失败")?;
@@ -207,9 +213,10 @@ pub fn start(port: u16, public: PathBuf, store: Store) -> Result<Gateway, String
         }
     }
     let listener = std::net::TcpListener::bind(("127.0.0.1", port)).map_err(fail)?;
+    let bound_port = listener.local_addr().map_err(fail)?.port();
     listener.set_nonblocking(true).map_err(fail)?;
     let s = Arc::new(Service {
-        port,
+        port: bound_port,
         public,
         data,
         store,
@@ -218,6 +225,7 @@ pub fn start(port: u16, public: PathBuf, store: Store) -> Result<Gateway, String
         stats: Mutex::new(json!({})),
         pool: Mutex::new(HashMap::new()),
         directories: Mutex::new(HashMap::new()),
+        inbox: inbox::InboxHub::new(),
         csrf: token()?,
         cache: Mutex::new(Some(cache)),
     });
@@ -240,7 +248,7 @@ pub fn start(port: u16, public: PathBuf, store: Store) -> Result<Gateway, String
             }
         })
     });
-    Ok(gateway)
+    Ok((gateway, bound_port))
 }
 
 #[cfg(test)]
@@ -252,9 +260,8 @@ mod tests {
         let store = Arc::new(Mutex::new(
             ConfigStore::open(Some(dir.path().into())).unwrap(),
         ));
-        let port = crate::pick_port();
-        let _gateway = start(
-            port,
+        let (_gateway, port) = start(
+            0,
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../public"),
             store,
         )
@@ -290,6 +297,77 @@ mod tests {
             assert_eq!(get("accounts").send().await.unwrap().status(), 200);
             assert_eq!(
                 get("cache")
+                    .header("x-csrf-token", token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                200
+            );
+            assert_eq!(get("contacts").send().await.unwrap().status(), 403);
+            assert_eq!(
+                client
+                    .put(format!("{base}/contacts"))
+                    .header("x-csrf-token", token)
+                    .body(r#"{"accountId":"acc1","contacts":[{"name":"Alice","address":"alice@example.com","lastUsed":123}]}"#)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                200
+            );
+            let contacts_res: Value = serde_json::from_slice(
+                &get("contacts")
+                    .header("x-csrf-token", token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                contacts_res["contacts"]["acc1"][0]["address"],
+                "alice@example.com"
+            );
+            assert_eq!(
+                client
+                    .delete(format!("{base}/contacts"))
+                    .header("x-csrf-token", token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                200
+            );
+            assert_eq!(get("drafts").send().await.unwrap().status(), 403);
+            assert_eq!(
+                client
+                    .put(format!("{base}/drafts"))
+                    .header("x-csrf-token", token)
+                    .body(r#"{"accountId":"acc1","key":"new","draft":{"to":"bob@example.com","subject":"Draft","text":"Body"}}"#)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                200
+            );
+            let draft_res: Value = serde_json::from_slice(
+                &get("drafts?id=acc1&key=new")
+                    .header("x-csrf-token", token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(draft_res["draft"]["subject"], "Draft");
+            assert_eq!(
+                client
+                    .delete(format!("{base}/drafts?id=acc1&key=new"))
                     .header("x-csrf-token", token)
                     .send()
                     .await

@@ -243,10 +243,7 @@ async fn transfer_from(offer: &Offer, path: &Path, window: &WebviewWindow, url: 
                 .headers()
                 .get("content-range")
                 .and_then(|v| v.to_str().ok())
-                == Some(format!("bytes {offset}-{}/{}", offer.size - 1, offer.size).as_str()) =>
-            {
-                ()
-            }
+                == Some(format!("bytes {offset}-{}/{}", offer.size - 1, offer.size).as_str()) => {}
             416 => {
                 let _ = fs::remove_file(path);
                 return Err("size");

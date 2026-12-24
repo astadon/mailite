@@ -56,11 +56,37 @@ pub(super) fn reusable(
 
 pub(super) const LOST: &str = "IMAP 连接已断开，请重试。";
 
-pub(super) fn retry(reused: bool, method: &Method, path: &[&str], p: &Params, error: &str) -> bool {
-    reused
-        && method == Method::GET
-        && error == LOST
-        && (path.len() != 2 || get(p, "peek") == "1" || get(p, "prefetch") == "1")
+// A connection can disappear during the first FETCH, even after a successful
+// login. Only replay side-effect-free operations, once, on a new session.
+pub(super) fn read_with_recovery<T>(
+    method: &Method,
+    path: &[&str],
+    p: &Params,
+    mut attempt: impl FnMut(&Params) -> Result<T>,
+) -> Result<(T, bool)> {
+    let safe = method == Method::GET
+        && match path {
+            ["folders"]
+            | ["messages"]
+            | ["messages", _, "raw"]
+            | ["messages", _, "attachments", _] => true,
+            ["messages", _] => get(p, "peek") == "1" || get(p, "prefetch") == "1",
+            _ => false,
+        };
+    match attempt(p) {
+        Ok(value) => Ok((value, false)),
+        Err(e) if safe && e == LOST => {
+            let mut retry = p.clone();
+            // The fast list already fills in missing snippets asynchronously.
+            if path == ["messages"] && get(p, "fast") == "1" && !p.contains_key("previews") {
+                retry.insert("headersOnly".into(), "1".into());
+                retry.insert("recovered".into(), "1".into());
+            }
+            std::thread::sleep(Duration::from_millis(250));
+            attempt(&retry).map(|value| (value, true))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]
@@ -75,10 +101,19 @@ mod tests {
         assert_ne!(lane(&list, &Method::GET), lane(&body, &Method::GET));
         assert_ne!(lane(&list, &Method::GET), lane(&["folders"], &Method::GET));
         let p = Params::new();
-        assert!(retry(true, &Method::GET, &list, &p, LOST));
-        assert!(!retry(false, &Method::GET, &list, &p, LOST));
-        assert!(!retry(true, &Method::POST, &flags, &p, LOST));
-        assert!(!retry(true, &Method::GET, &body, &p, LOST));
-        assert!(!retry(true, &Method::GET, &list, &p, "权限不足"));
+        for (method, path, reason, calls) in [
+            (Method::GET, list.as_slice(), LOST, 2),
+            (Method::POST, flags.as_slice(), LOST, 1),
+            (Method::GET, body.as_slice(), LOST, 1),
+            (Method::GET, list.as_slice(), "权限不足", 1),
+        ] {
+            let mut count = 0;
+            let result = read_with_recovery(&method, path, &p, |_| {
+                count += 1;
+                Err::<(), _>(reason.to_string())
+            });
+            assert_eq!(result.unwrap_err(), reason);
+            assert_eq!(count, calls);
+        }
     }
 }

@@ -44,6 +44,7 @@ export function messageImages(id, scope, html) {
       entry.article.inert = false;
       entry.frame.className = 'mail-html';
       entry.frame.parentElement.className = 'mail-html-frame is-ready';
+      entry.release.setSuspended?.(false);
       return entry;
     },
     suspend(article, body, release) {
@@ -67,6 +68,7 @@ export function messageImages(id, scope, html) {
       for (const node of [...article.children]) if (node !== body) node.remove();
       frame.className = '';
       frame.parentElement.className = '';
+      release.setSuspended?.(true);
       const timer = setTimeout(() => discard(key), 300000);
       entries.set(key, { id, size, html, article, body, frame, release, timer });
       bytes += size;

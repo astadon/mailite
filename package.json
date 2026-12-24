@@ -1,6 +1,6 @@
 {
   "name": "mailite",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "轻邮 Mailite —— 跨平台轻量邮箱管理工具",
   "private": true,
   "type": "module",
@@ -9,6 +9,7 @@
   },
   "scripts": {
     "start": "node src/cli.js",
+    "check": "node scripts/check-frontend.mjs",
     "test": "node --test",
     "tauri:dev": "cargo tauri dev",
     "tauri:build": "npm run desktop:build",

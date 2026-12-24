@@ -1,13 +1,29 @@
 // UID 的作用域是当前邮箱文件夹。切换上下文时由调用方清空列表。
 const rendered = new WeakMap();
 
+function sameAddress(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.address === b.address && a.name === b.name;
+}
+
+function sameRecipients(a, b) {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b)) return sameAddress(a, b);
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (!sameAddress(a[i], b[i])) return false;
+  }
+  return true;
+}
+
 function sameContent(previous, next) {
   // 已加载页追加与本地标志修改保留对象引用；静默同步可能返回全新的对象。
   return previous === next || (
     previous.subject === next.subject && previous.snippet === next.snippet &&
     previous.date === next.date && previous.hasAttachments === next.hasAttachments &&
-    JSON.stringify(previous.from) === JSON.stringify(next.from) &&
-    JSON.stringify(previous.to) === JSON.stringify(next.to)
+    sameAddress(previous.from, next.from) &&
+    sameRecipients(previous.to, next.to)
   );
 }
 
@@ -77,16 +93,20 @@ function reconcileRows(list, messages, { create, sync, appendFrom, keepPosition 
 const windows = new WeakMap();
 const threshold = 240;
 function rowStep() {
-  const { density, snippets } = document.documentElement.dataset;
+  const { density, snippets, font } = document.documentElement.dataset;
+  const fontDelta = font === 'large' ? 2 : font === 'small' ? -1 : 0;
   const padding = density === 'compact' ? 10 : density === 'loose' ? 32 : 20;
+  const snippetLines = snippets === '0' ? 0 : snippets === '2' ? 2 : 1;
   const lines = snippets === '0' ? 17 : snippets === '2' ? 52 : 35;
+  const adjustedLines = lines + fontDelta * (1 + snippetLines) * 1.5;
   const minimum = snippets === '0' ? 54 : density === 'compact' ? 60 : density === 'loose' ? 88 : 74;
-  return Math.max(minimum, 18 + lines + padding) + 3;
+  return Math.ceil(Math.max(minimum, 18 + adjustedLines + padding)) + 3;
 }
 
 export function resetMessageWindow(list) {
   const view = windows.get(list);
   if (!view) return;
+  if (view.raf != null) cancelAnimationFrame(view.raf);
   for (const row of list.children) {
     row.removeAttribute('aria-posinset');
     row.removeAttribute('aria-setsize');
@@ -100,7 +120,7 @@ export function resetMessageWindow(list) {
   list.classList.remove('windowed');
 }
 
-function paintWindow(list, view, top, force = false) {
+function paintWindow(list, view, top, force = false, syncScroll = true) {
   const step = rowStep();
   const count = view.messages.length;
   const visible = Math.max(8, Math.ceil(list.clientHeight / step));
@@ -118,7 +138,7 @@ function paintWindow(list, view, top, force = false) {
     row.setAttribute('aria-posinset', String(++index));
     row.setAttribute('aria-setsize', String(count));
   }
-  list.scrollTop = top;
+  if (syncScroll && Math.abs(list.scrollTop - top) > 0.5) list.scrollTop = top;
 }
 
 export function revealMessage(list, index) {
@@ -126,7 +146,7 @@ export function revealMessage(list, index) {
   if (!view || index < 0) return;
   const offset = index * view.step;
   if (offset < list.scrollTop || offset + view.step > list.scrollTop + list.clientHeight) {
-    paintWindow(list, view, Math.max(0, offset - Math.floor(list.clientHeight / 2)), true);
+    paintWindow(list, view, Math.max(0, offset - Math.floor(list.clientHeight / 2)), true, true);
   }
 }
 
@@ -139,10 +159,16 @@ export function reconcileMessages(list, messages, options) {
   }
   let top = list.scrollTop;
   if (!view) {
-    view = { step: rowStep() };
-    view.scroll = () => paintWindow(list, view, list.scrollTop);
+    view = { step: rowStep(), raf: null };
+    view.scroll = () => {
+      if (view.raf != null) return;
+      view.raf = requestAnimationFrame(() => {
+        view.raf = null;
+        if (windows.get(list) === view) paintWindow(list, view, list.scrollTop, false, false);
+      });
+    };
     view.observer = new ResizeObserver(() => {
-      if (windows.get(list) === view) paintWindow(list, view, list.scrollTop * rowStep() / view.step);
+      if (windows.get(list) === view) paintWindow(list, view, list.scrollTop * rowStep() / view.step, false, true);
     });
     view.observer.observe(list);
     list.addEventListener('scroll', view.scroll, { passive: true });
@@ -156,5 +182,5 @@ export function reconcileMessages(list, messages, options) {
   }
   view.messages = messages;
   view.options = { create: options.create, sync: options.sync };
-  paintWindow(list, view, top, true);
+  paintWindow(list, view, top, true, true);
 }

@@ -20,9 +20,11 @@ const labels = {
   '只看星标邮件':'Starred only','将当前文件夹全部标为已读':'Mark folder as read','选择一封邮件开始阅读':'Select a message to read',
   '写信':'Compose','写新邮件':'New message','快捷键':'Shortcuts','键盘快捷键':'Keyboard shortcuts',
   '新邮件':'New mail','开启新邮件系统通知':'Enable notifications','已开启新邮件系统通知，点击关闭':'Disable notifications',
-  '欢迎使用轻邮 Mailite':'Welcome to Mailite','连接 QQ 邮箱、Gmail 或网易 163 邮箱，在本地安全地收发邮件。凭据仅加密保存在本机。':'Connect your mailbox. Your credentials are encrypted on this device.',
-  'QQ 邮箱':'QQ Mail','网易 163 邮箱':'163 Mail','自定义邮箱':'Other accounts','自定义':'Custom',
-  '添加 QQ 邮箱':'Add QQ Mail','添加 Gmail':'Add Gmail','添加 163 邮箱':'Add 163 Mail','添加自定义账户':'Add another account',
+  '欢迎使用轻邮 Mailite':'Welcome to Mailite',
+  '连接 QQ 邮箱、Gmail、网易 163 或 126 邮箱，在本地安全地收发邮件。凭据仅加密保存在本机。':'Connect QQ Mail, Gmail, 163 or 126 Mail. Your credentials are encrypted on this device.',
+  '连接 QQ 邮箱、Gmail 或网易 163 邮箱，在本地安全地收发邮件。凭据仅加密保存在本机。':'Connect your mailbox. Your credentials are encrypted on this device.',
+  'QQ 邮箱':'QQ Mail','网易 163 邮箱':'163 Mail','网易 126 邮箱':'126 Mail','自定义邮箱':'Other accounts','自定义':'Custom',
+  '添加 QQ 邮箱':'Add QQ Mail','添加 Gmail':'Add Gmail','添加 163 邮箱':'Add 163 Mail','添加 126 邮箱':'Add 126 Mail','添加自定义账户':'Add another account',
   '查看详细配置教程':'Setup guide','支持任意开启 IMAP/SMTP 的邮箱服务商。所有凭据仅保存在本机数据目录中。':'Any IMAP/SMTP provider is supported. Credentials stay on this device.',
   '登录 QQ 邮箱网页版，进入「设置 → 账户」。':'Open Settings → Account in QQ Mail.',
   '开启 IMAP/SMTP 服务，并按提示生成授权码。':'Enable IMAP/SMTP and generate an authorization code.',
@@ -30,9 +32,14 @@ const labels = {
   '打开':'Open','Google 账号安全性':'Google Account Security','页面，开启「两步验证」。':'and enable 2-Step Verification.',
   ['应用专用密码']: 'App passwords','页面，创建并复制 16 位密码（找不到入口请看详细教程）。':'and create a 16-character password.',
   '在':'In','Gmail IMAP 设置':'Gmail IMAP settings','中启用 IMAP，保存后回到轻邮填写邮箱与密码。':'enable IMAP, save, then return to Mailite.',
-  '登录':'Sign in to','网易 163 邮箱网页版':'163 Mail','，进入「设置 → POP3/SMTP/IMAP」。':' and open Settings → POP3/SMTP/IMAP.',
+  '登录':'Sign in to','网易 163 邮箱网页版':'163 Mail','网易 126 邮箱网页版':'126 Mail','，进入「设置 → POP3/SMTP/IMAP」。':' and open Settings → POP3/SMTP/IMAP.',
   '开启 IMAP/SMTP 服务，按提示生成客户端授权码。':'Enable IMAP/SMTP and generate an app password.',
   '填写完整的 @163.com 地址和授权码。':'Enter your full @163.com address and app password.',
+  '填写完整的 @126.com 地址和授权码。':'Enter your full @126.com address and app password.',
+  '当前处于离线状态，仅可查看已缓存邮件':'You are offline. Showing cached messages only.',
+  '实时监听':'Live','离线缓存':'Offline','默认走系统代理':'System proxy by default',
+  'AES-256-GCM 本地加密 · 直连邮箱服务商 · 无云端中转':'AES-256-GCM local encryption · Direct IMAP/SMTP · No cloud relay',
+  '发现上次未发送的本地草稿':'Unsent local draft found','恢复草稿':'Restore draft','丢弃':'Discard','带入原附件':'Include original attachments',
   '取消':'Cancel','确定':'OK','删除':'Delete','保存':'Save','编辑':'Edit','关闭':'Close','重试':'Retry','加载中…':'Loading…',
   '加载更多':'Load more','重试加载':'Retry','主题':'Subject','发件人':'From','收件人':'To','抄送':'Cc','密送':'Bcc','正文':'Message',
   '发送':'Send','发送邮件':'Send message','回复':'Reply','回复邮件':'Reply','全部回复':'Reply all','转发':'Forward','转发邮件':'Forward',
@@ -51,12 +58,30 @@ const labels = {
   '全选已加载邮件':'Select loaded messages','关闭阅读区，返回列表':'Back to list','点击勾选框':'Click checkbox',
   '连续选择或取消选择':'Select range','关闭弹窗、侧栏或取消选择':'Dismiss or clear selection','补全联系人、转到下一栏或在正文换行':'Complete address, advance or insert line break',
 };
+export const SHORTCUT_EN_LABELS = {
+  '/': 'Search',
+  c: 'Compose',
+  j: 'Next',
+  k: 'Previous',
+  u: 'Back',
+  r: 'Reply',
+  a: 'Reply all',
+  f: 'Forward',
+  p: 'Print',
+  s: 'Star',
+  '?': 'Help',
+};
+
+export function hasTranslation(label) {
+  return Object.hasOwn(labels, label);
+}
+
 export function ui(label) {
   return document.documentElement.lang === 'en' && Object.hasOwn(labels,label) ? labels[label] : label;
 }
 const originals = new WeakMap();
 export function localize(root) {
-  const controls = root.querySelectorAll('.topbar button,.topbar input,.section-head > *,.list-head-actions button,.batch-bar button,.onboarding :is(h1,h3,li,a,p,button),.placeholder-title,.placeholder-hints,.reader-toolbar :is(button,.btn-text),.reader-footer-actions button,.modal:not(.settings) :is(.modal-header h2,.field-label,.optional,summary,button,input,textarea,.shortcut-section h3,.shortcut-row dd,.inbox-search label,.search-options span)');
+  const controls = root.querySelectorAll('.offline-banner,.topbar button,.topbar input,.section-head > *,.list-head-actions button,.batch-bar button,.onboarding :is(h1,h3,li,a,p,button,.provider-meta,.onboarding-trust span),.placeholder-title,.placeholder-hints,.reader-toolbar :is(button,.btn-text),.reader-footer-actions button,.modal:not(.settings) :is(.modal-header h2,.field-label,.optional,summary,button,input,textarea,.shortcut-section h3,.shortcut-row dd,.inbox-search label,.search-options span)');
   for (const node of controls) {
     const attrs = originals.get(node) || {};
     for (const name of ['title','placeholder','aria-label']) {

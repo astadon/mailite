@@ -20,6 +20,17 @@ test('splitLinks 处理句尾标点与行首链接', () => {
   ]);
 });
 
+test('splitLinks 保留成对括号并忽略无效裸协议', () => {
+  assert.deepEqual(
+    splitLinks('(参考 https://en.wikipedia.org/wiki/Rust_(programming_language)). 还有 https://...'),
+    [
+      { type: 'text', value: '(参考 ' },
+      { type: 'link', value: 'https://en.wikipedia.org/wiki/Rust_(programming_language)' },
+      { type: 'text', value: '). 还有 https://...' },
+    ],
+  );
+});
+
 test('splitLinks 无链接、空值与 null', () => {
   assert.deepEqual(splitLinks('普通文本'), [{ type: 'text', value: '普通文本' }]);
   assert.deepEqual(splitLinks(''), []);

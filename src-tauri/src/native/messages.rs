@@ -55,6 +55,12 @@ fn decode(name: &str) -> String {
     out
 }
 pub(super) fn err(e: imap::Error) -> String {
+    // imap 3.0.0-alpha.15 uses a synthetic BYE when its response decoder fails.
+    if matches!(&e, imap::Error::Bye(bye) if bye.code.is_none() && bye.information == "no explanation given")
+        || matches!(&e, imap::Error::Parse(_))
+    {
+        return "无法解析邮件服务器返回的 IMAP 响应。".into();
+    }
     if matches!(
         e,
         imap::Error::Io(_) | imap::Error::ConnectionLost | imap::Error::Bye(_)
@@ -300,6 +306,7 @@ fn list<T: std::io::Read + std::io::Write>(
     p: &Params,
     validity: &str,
     count: u32,
+    use_body_structure: bool,
 ) -> Result<Value> {
     let page = get(p, "page").parse::<usize>().unwrap_or(1).max(1);
     let size = get(p, "pageSize")
@@ -312,13 +319,29 @@ fn list<T: std::io::Read + std::io::Write>(
     let q = search(p)?;
     let mut total = count as usize;
     let mut more = false;
-    let mut uid = true;
-    // Verify the UID range before downloading headers. A simultaneous expunge
-    // can hide arrivals in the difference between the two EXISTS counts.
+    let mut rows = vec![];
     let after = get(p, "afterUid").parse::<u32>().unwrap_or_default();
     let previous = get(p, "previousTotal").parse::<u32>().unwrap_or_default();
     let delta = p.contains_key("afterUid");
-    let set = if delta {
+    let known: std::collections::HashSet<u32> = if q.is_empty()
+        && before == 0
+        && !delta
+        && previews.is_empty()
+        && !validity.is_empty()
+        && get(p, "validity") == validity
+    {
+        get(p, "known")
+            .split(',')
+            .take(100)
+            .filter_map(|s| s.parse::<u32>().ok().filter(|u| *u > 0))
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+    let mut uid = true;
+    // Verify the UID range before downloading headers. A simultaneous expunge
+    // can hide arrivals in the difference between the two EXISTS counts.
+    let mut set = if delta {
         if after == 0
             || after == u32::MAX
             || validity.is_empty()
@@ -363,12 +386,30 @@ fn list<T: std::io::Read + std::io::Write>(
             }
         }
     } else {
-        let mut ids = c
-            .uid_search(if q.is_empty() { "ALL" } else { &q })
-            .map_err(err)?
-            .into_iter()
-            .collect::<Vec<_>>();
-        total = ids.len();
+        let search_query = if !q.is_empty() {
+            q.clone()
+        } else if oldest {
+            if before == u32::MAX {
+                String::new()
+            } else {
+                format!("UID {}:*", before + 1)
+            }
+        } else if before <= 1 {
+            String::new()
+        } else {
+            format!("UID 1:{}", before - 1)
+        };
+        let mut ids: Vec<u32> = if search_query.is_empty() {
+            Vec::new()
+        } else {
+            c.uid_search(&search_query)
+                .map_err(err)?
+                .into_iter()
+                .collect()
+        };
+        if !q.is_empty() {
+            total = ids.len();
+        }
         ids.sort_unstable();
         if !oldest {
             ids.reverse()
@@ -389,46 +430,89 @@ fn list<T: std::io::Read + std::io::Write>(
             .collect::<Vec<_>>()
             .join(",")
     };
-    let mut rows = vec![];
+    if !set.is_empty() && !known.is_empty() {
+        let light = c.fetch(&set, "(UID FLAGS)").map_err(err)?;
+        let mut missing = Vec::new();
+        for f in light.iter() {
+            let Some(u) = f.uid else { continue };
+            if known.contains(&u) {
+                rows.push(json!({
+                    "uid": u,
+                    "unchanged": true,
+                    "seen": f.flags().contains(&Flag::Seen),
+                    "flagged": f.flags().contains(&Flag::Flagged),
+                }));
+            } else {
+                missing.push(u.to_string());
+            }
+        }
+        uid = true;
+        set = missing.join(",");
+    }
     if !set.is_empty() {
-        let query = if delta && get(p, "deferStructure") == "1" {
-            "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])"
-        } else if delta || (get(p, "headersOnly") == "1" && previews.is_empty()) {
-            "(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])"
+        let include_structure = use_body_structure && !(delta && get(p, "deferStructure") == "1");
+        let include_preview = !delta && (get(p, "headersOnly") != "1" || !previews.is_empty());
+        let mut query = if !previews.is_empty() {
+            String::from("(UID")
         } else {
-            "(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER] BODY.PEEK[]<0.8192>)"
+            String::from(
+                "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE)]",
+            )
         };
+        if include_structure {
+            query.push_str(" BODYSTRUCTURE");
+        }
+        if include_preview {
+            query.push_str(" BODY.PEEK[]<0.8192>");
+        }
+        query.push(')');
         let result = if uid {
-            c.uid_fetch(set, query)
+            c.uid_fetch(set, &query)
         } else {
-            c.fetch(set, query)
+            c.fetch(set, &query)
         }
         .map_err(err)?;
         for f in result.iter() {
-            if f.uid.is_none() || f.header().is_none() {
+            if f.uid.is_none() {
                 continue;
             }
-            let Some(mut m) = mime::parse(f.header().unwrap(), None) else {
-                continue;
-            };
-            let snippet = f
+            let sample = f
                 .body()
-                .and_then(|raw| mail_parser::MessageParser::default().parse(raw))
-                .and_then(|msg| {
-                    msg.body_text(0).map(|v| {
-                        v.split_whitespace()
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                            .chars()
-                            .take(180)
-                            .collect::<String>()
-                    })
+                .and_then(|raw| mail_parser::MessageParser::default().parse(raw));
+            let snippet = sample
+                .as_ref()
+                .and_then(|msg| msg.body_text(0))
+                .map(|text| {
+                    text.split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(180)
+                        .collect::<String>()
                 })
                 .unwrap_or_default();
+            // A truncated sample can confirm an attachment, but may omit later MIME parts.
+            let has_attachments = f.bodystructure().map(attachment).or_else(|| {
+                sample
+                    .as_ref()
+                    .is_some_and(|msg| {
+                        msg.attachments().any(|part| {
+                            use mail_parser::MimeHeaders;
+                            part.content_id().is_none() && part.attachment_name().is_some()
+                        })
+                    })
+                    .then_some(true)
+            });
             if !previews.is_empty() {
-                rows.push(json!({"uid":f.uid,"snippet":snippet,"hasAttachments":f.bodystructure().is_some_and(attachment)}));
+                rows.push(json!({"uid":f.uid,"snippet":snippet,"hasAttachments":has_attachments}));
                 continue;
             }
+            let Some(header_bytes) = f.header() else {
+                continue;
+            };
+            let Some(mut m) = mime::parse(header_bytes, None) else {
+                continue;
+            };
             m = metadata(f, m);
             for k in ["html", "attachments", "text", "cc"] {
                 m.as_object_mut().unwrap().remove(k);
@@ -436,7 +520,7 @@ fn list<T: std::io::Read + std::io::Write>(
             m["snippet"] = json!(snippet);
             m["previewLoaded"] = json!(f.body().is_some());
             m["size"] = json!(f.size);
-            m["hasAttachments"] = json!(f.bodystructure().is_some_and(attachment));
+            m["hasAttachments"] = json!(has_attachments);
             rows.push(m);
         }
     }
@@ -463,7 +547,7 @@ fn list<T: std::io::Read + std::io::Write>(
     }
     let next = rows.last().map(|m| m["uid"].clone());
     Ok(
-        json!({"messages":rows,"page":page,"pageSize":size,"total":total,"hasMore":more,"validity":validity,"nextBeforeUid":next}),
+        json!({"messages":rows,"recovered":get(p,"recovered")=="1","page":page,"pageSize":size,"total":total,"hasMore":more,"validity":validity,"nextBeforeUid":next}),
     )
 }
 fn valid_uid(s: &str) -> Result<String> {
@@ -488,17 +572,30 @@ fn download(name: &str, bytes: Vec<u8>) -> Result<Response> {
     )
         .into_response())
 }
+pub struct RequestContext<'a> {
+    pub id: &'a str,
+    pub path: &'a [&'a str],
+    pub params: &'a Params,
+    pub body: &'a Value,
+    pub generation: u64,
+    pub use_body_structure: bool,
+}
+
 pub fn execute<T: std::io::Read + std::io::Write>(
     s: &Service,
     c: &mut imap::Session<T>,
-    id: &str,
-    path: &[&str],
-    p: &Params,
-    v: &Value,
-    generation: u64,
+    req: &RequestContext<'_>,
     selected: &mut Option<(String, imap::types::Mailbox)>,
     skipped: &mut bool,
 ) -> Result<Response> {
+    let RequestContext {
+        id,
+        path,
+        params: p,
+        body: v,
+        generation,
+        use_body_structure,
+    } = *req;
     let current = || s.generation.load(Ordering::Acquire) == generation;
     if path == ["folders"] {
         let only = get(p, "inboxOnly") == "1";
@@ -542,7 +639,7 @@ pub fn execute<T: std::io::Read + std::io::Write>(
         return Ok(error(StatusCode::CONFLICT, "文件夹已变化，请刷新后重试。"));
     }
     if path == ["messages"] {
-        let r = list(c, p, &validity, mailbox.exists)?;
+        let r = list(c, p, &validity, mailbox.exists, use_body_structure)?;
         let before = get(p, "beforeUid").parse::<u32>().unwrap_or_default();
         if current()
             && search(p)?.is_empty()
@@ -559,14 +656,7 @@ pub fn execute<T: std::io::Read + std::io::Write>(
         }
         s.generation.fetch_add(1, Ordering::SeqCst);
         if let Some(dir) = s.directories.lock().unwrap().get_mut(id) {
-            // Inbox STATUS is always live. Retain unaffected label counts.
             dir.checked.remove(folder);
-            if let Some(target) = v["target"].as_str() {
-                dir.checked.remove(target);
-            }
-            if path.last() == Some(&"delete") {
-                dir.checked.clear();
-            }
         }
         let _ = s.db("change", json!([id,folder,null,{"seen":true}]));
         return Ok(reply(json!({"ok":true,"folder":folder})));
@@ -643,12 +733,27 @@ pub fn execute<T: std::io::Read + std::io::Write>(
                     c.uid_expunge(&set).map_err(err)?;
                     target.clear();
                 } else {
-                    target = folders(c, false, false)?
-                        .iter()
-                        .find(|f| f["specialUse"] == "\\Trash")
-                        .and_then(|f| f["path"].as_str())
-                        .ok_or("找不到废件箱，未删除邮件。")?
-                        .into();
+                    let cached_trash = s
+                        .directories
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(id)
+                        .and_then(|dir| {
+                            dir.rows
+                                .iter()
+                                .find(|f| f["specialUse"] == "\\Trash")
+                                .and_then(|f| f["path"].as_str())
+                                .map(str::to_owned)
+                        });
+                    target = match cached_trash {
+                        Some(path) => path,
+                        None => folders(c, false, false)?
+                            .iter()
+                            .find(|f| f["specialUse"] == "\\Trash")
+                            .and_then(|f| f["path"].as_str())
+                            .ok_or("找不到废件箱，未删除邮件。")?
+                            .into(),
+                    };
                     result["trash"] = json!(target);
                 }
             } else if target.is_empty() {
@@ -704,29 +809,20 @@ pub fn execute<T: std::io::Read + std::io::Write>(
             return Ok(error(StatusCode::PAYLOAD_TOO_LARGE, "大邮件按需读取。"));
         }
     }
-    let request = if path.len() == 4 && p.contains_key("part") {
-        Some((
-            path[3].parse::<usize>().map_err(|_| "附件编号错误")?,
-            get(p, "part"),
-        ))
-    } else {
-        None
-    };
-    let partial = if request.is_some() || (path.len() == 2 && get(p, "compact") != "1") {
-        parts::fetch(c, uid, request)?
+    if path.len() == 4 && p.contains_key("part") {
+        let index = path[3].parse::<usize>().map_err(|_| "附件编号错误")?;
+        if let Some((name, raw_bytes)) = parts::fetch_attachment(c, uid, index, get(p, "part"))? {
+            return download(&name, raw_bytes);
+        }
+    }
+    // QQ can return BODYSTRUCTURE values the IMAP decoder rejects. The raw MIME
+    // path also supplies attachments. Keep existing part-addressed links valid.
+    let partial = if use_body_structure && path.len() == 2 && get(p, "compact") != "1" {
+        parts::fetch(c, uid)?
     } else {
         None
     };
     let mut m = if let Some(m) = partial {
-        if request.is_some() {
-            use base64::{engine::general_purpose::STANDARD, Engine};
-            return download(
-                m["filename"].as_str().unwrap_or("attachment"),
-                STANDARD
-                    .decode(string(&m["base64"]))
-                    .map_err(|_| "附件解码失败")?,
-            );
-        }
         m
     } else {
         let rows = c
@@ -814,6 +910,126 @@ mod tests {
         dir.merge(rows, true);
         assert_eq!(dir.missing().collect::<Vec<_>>(), vec![1, 2]);
     }
+    #[test]
+    fn fresh_connection_lost_mid_fetch_recovers_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let thread = std::thread::spawn(move || {
+            for n in 0..2 {
+                let mut reader = BufReader::new(listener.accept().unwrap().0);
+                reader
+                    .get_mut()
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                reader.get_mut().write_all(b"* OK ready\r\n").unwrap();
+                for command in ["LOGIN", "SELECT", "FETCH"] {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let (tag, request) = line.split_once(' ').unwrap();
+                    assert!(request.starts_with(command), "{request}");
+                    let stream = reader.get_mut();
+                    if command == "SELECT" {
+                        stream
+                            .write_all(b"* 1 EXISTS\r\n* OK [UIDVALIDITY 77] valid\r\n")
+                            .unwrap();
+                    }
+                    if command == "FETCH" {
+                        if n == 0 {
+                            assert!(request.contains("BODY.PEEK[]"));
+                            stream
+                                .write_all(b"* 1 FETCH (UID 9 BODY[HEADER] {128}\r\nSubject: par")
+                                .unwrap();
+                            break;
+                        }
+                        assert!(!request.contains("BODY.PEEK[]"));
+                        let h = "From: Sender <a@example.org>\r\nSubject: recovered\r\n\r\n";
+                        write!(
+                            stream,
+                            "* 1 FETCH (UID 9 FLAGS () BODY[HEADER] {{{}}}\r\n{h})\r\n",
+                            h.len()
+                        )
+                        .unwrap();
+                    }
+                    write!(stream, "{tag} OK complete\r\n").unwrap();
+                }
+            }
+        });
+        let p = Params::from([("fast".into(), "1".into())]);
+        let (data, replayed) =
+            pool::read_with_recovery(&Method::GET, &["messages"], &p, |params| {
+                let tcp = TcpStream::connect(addr).unwrap();
+                tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut client = imap::Client::new(tcp);
+                client.read_greeting().unwrap();
+                let mut session = client.login("fake", "fixture").unwrap();
+                let m = session.select("INBOX").unwrap();
+                list(&mut session, params, "77", m.exists, true)
+            })
+            .unwrap();
+        thread.join().unwrap();
+        assert!(replayed);
+        assert_eq!(data["recovered"], true);
+        assert_eq!(data["messages"][0]["subject"], "recovered");
+        assert_eq!(data["messages"][0]["previewLoaded"], false);
+    }
+
+    #[test]
+    fn qq_fetch_uses_headers_and_previews_without_body_structure() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let thread = std::thread::spawn(move || {
+            let mut reader = BufReader::new(listener.accept().unwrap().0);
+            reader
+                .get_mut()
+                .set_read_timeout(Some(Duration::from_secs(4)))
+                .unwrap();
+            reader.get_mut().write_all(b"* OK ready\r\n").unwrap();
+            let header = "From: Sender <user@example.org>\r\nSubject: QQ fixture\r\n\r\n";
+            let body = format!("{header}Test snippet");
+            for (command, preview) in [
+                ("LOGIN", false),
+                ("FETCH", true),
+                ("FETCH", false),
+                ("UID FETCH", true),
+            ] {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let (tag, request) = line.split_once(' ').unwrap();
+                assert!(request.starts_with(command));
+                assert!(!request.contains("BODYSTRUCTURE"));
+                assert_eq!(request.contains("BODY.PEEK[]<0.8192>"), preview);
+                let socket = reader.get_mut();
+                if command != "LOGIN" {
+                    write!(
+                        socket,
+                        "* 1 FETCH (UID 9 FLAGS () BODY[HEADER] {{{}}}\r\n{header}",
+                        header.len()
+                    )
+                    .unwrap();
+                    if preview {
+                        write!(socket, " BODY[]<0> {{{}}}\r\n{body}", body.len()).unwrap();
+                    }
+                    write!(socket, ")\r\n").unwrap();
+                }
+                write!(socket, "{tag} OK complete\r\n").unwrap();
+            }
+        });
+        let mut client = imap::Client::new(TcpStream::connect(addr).unwrap());
+        client.read_greeting().unwrap();
+        let mut c = client.login("fake", "fixture").unwrap();
+        let page = list(&mut c, &Params::new(), "77", 1, false).unwrap();
+        assert_eq!(page["messages"][0]["subject"], "QQ fixture");
+        assert_eq!(page["messages"][0]["snippet"], "Test snippet");
+        let mut p = Params::from([("headersOnly".into(), "1".into())]);
+        let page = list(&mut c, &p, "77", 1, false).unwrap();
+        assert_eq!(page["messages"][0]["previewLoaded"], false);
+        p.insert("previews".into(), "9".into());
+        p.insert("validity".into(), "77".into());
+        let page = list(&mut c, &p, "77", 1, false).unwrap();
+        assert_eq!(page["previews"][0]["snippet"], "Test snippet");
+        thread.join().unwrap();
+    }
+
     #[test]
     fn loopback_imap() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -905,23 +1121,110 @@ mod tests {
             &selected
         ));
         let mut p = Params::from([("pageSize".into(), "1".into())]);
-        let page = list(&mut c, &p, "77", 2).unwrap();
+        let page = list(&mut c, &p, "77", 2, true).unwrap();
         assert_eq!(page["messages"][0]["uid"], 9);
         assert_eq!(page["messages"][0]["subject"], "Hello");
         assert_eq!(page["messages"][0]["snippet"], "test snippet");
         assert_eq!(page["messages"][0]["flagged"], true);
         p.insert("beforeUid".into(), "9".into());
-        assert_eq!(list(&mut c, &p, "77", 3).unwrap()["messages"][0]["uid"], 8);
+        assert_eq!(
+            list(&mut c, &p, "77", 3, true).unwrap()["messages"][0]["uid"],
+            8
+        );
         p.remove("beforeUid");
         p.insert("deferStructure".into(), "1".into());
         p.insert("afterUid".into(), "8".into());
         p.insert("previousTotal".into(), "1".into());
         p.insert("validity".into(), "77".into());
-        assert_eq!(list(&mut c, &p, "78", 2).unwrap()["incremental"], false);
-        assert_eq!(list(&mut c, &p, "77", 52).unwrap()["incremental"], false);
-        let delta = list(&mut c, &p, "77", 2).unwrap();
+        assert_eq!(
+            list(&mut c, &p, "78", 2, true).unwrap()["incremental"],
+            false
+        );
+        assert_eq!(
+            list(&mut c, &p, "77", 52, true).unwrap()["incremental"],
+            false
+        );
+        let delta = list(&mut c, &p, "77", 2, true).unwrap();
         assert_eq!(delta["incremental"], true);
         assert_eq!(delta["messages"][0]["uid"], 9);
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn known_uids_skip_headers_and_previews_skip_header_fetch() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let thread = std::thread::spawn(move || {
+            let mut r = BufReader::new(listener.accept().unwrap().0);
+            r.get_mut()
+                .set_read_timeout(Some(Duration::from_secs(4)))
+                .unwrap();
+            r.get_mut().write_all(b"* OK ready\r\n").unwrap();
+            for step in 0..4 {
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                let (tag, request) = line.split_once(' ').unwrap();
+                let resp = match step {
+                    0 => String::new(), // LOGIN
+                    1 => {
+                        assert!(request.starts_with("FETCH 1:2 (UID FLAGS)"), "{request}");
+                        "* 1 FETCH (UID 10 FLAGS (\\Seen))\r\n* 2 FETCH (UID 11 FLAGS (\\Flagged))\r\n"
+                            .to_owned()
+                    }
+                    2 => {
+                        assert!(request.starts_with("UID FETCH 11 "), "{request}");
+                        assert!(request.contains("HEADER.FIELDS (FROM TO SUBJECT DATE)"));
+                        let hdr = "From: New <n@example.com>\r\nSubject: Fresh\r\n\r\n";
+                        let body = format!("{hdr}Fresh snippet");
+                        format!(
+                            "* 2 FETCH (UID 11 FLAGS (\\Flagged) RFC822.SIZE 64 BODY[HEADER.FIELDS (FROM TO SUBJECT DATE)] {{{}}}\r\n{hdr} BODY[]<0> {{{}}}\r\n{body})\r\n",
+                            hdr.len(),
+                            body.len()
+                        )
+                    }
+                    _ => {
+                        assert!(request.starts_with("UID FETCH 11 (UID"), "{request}");
+                        assert!(!request.contains("HEADER"), "{request}");
+                        let body = "Subject: Ignored\r\n\r\nPreview text";
+                        format!(
+                            "* 2 FETCH (UID 11 BODY[]<0> {{{}}}\r\n{body})\r\n",
+                            body.len()
+                        )
+                    }
+                };
+                write!(r.get_mut(), "{resp}{tag} OK done\r\n").unwrap();
+            }
+        });
+        let tcp = TcpStream::connect(addr).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+        let mut client = imap::Client::new(tcp);
+        client.read_greeting().unwrap();
+        let mut c = client.login("user", "fixture").unwrap();
+        let p = Params::from([
+            ("pageSize".into(), "2".into()),
+            ("validity".into(), "77".into()),
+            ("known".into(), "10".into()),
+        ]);
+        let res = list(&mut c, &p, "77", 2, true).unwrap();
+        let msgs = res["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["uid"], 11);
+        assert_eq!(msgs[0]["subject"], "Fresh");
+        assert_eq!(msgs[1]["uid"], 10);
+        assert_eq!(msgs[1]["unchanged"], true);
+        assert_eq!(msgs[1]["seen"], true);
+        let prev = list(
+            &mut c,
+            &Params::from([
+                ("validity".into(), "77".into()),
+                ("previews".into(), "11".into()),
+            ]),
+            "77",
+            2,
+            false,
+        )
+        .unwrap();
+        assert_eq!(prev["previews"][0]["snippet"], "Preview text");
         thread.join().unwrap();
     }
 }

@@ -11,6 +11,7 @@ let total = 80;
 let push;
 let stopped = false;
 let requests = 0;
+let failRefresh = false;
 let deltas = 0;
 let stalledRead;
 let unread = 0;
@@ -36,6 +37,7 @@ const service = {
   listMessages(id, { page, pageSize, cursor, headerPage, sync }) {
     if (sync?.previews) return { previews: sync.previews.map(uid => ({ uid: Number(uid), snippet: '补充摘要', hasAttachments: true })) };
     requests++;
+    if (failRefresh) throw new Error('IMAP 连接已断开，请重试。');
     if (sync?.afterUid) {
       deltas++;
       assert.equal(sync.validity, '7');
@@ -156,6 +158,17 @@ try {
   push(--total, false);
   await item(83).waitFor({ state: 'detached' });
   assert.equal(await page.locator('.reader-subject').count(), 0);
+  assert.equal(await item(55).locator('.message-check').isChecked(), true);
+  failRefresh = true;
+  await page.locator('#refresh-btn').click();
+  const retry = page.locator('.toast-action').filter({ hasText: '重试' });
+  await retry.waitFor();
+  assert.equal(await item(55).locator('.message-check').isChecked(), true);
+  failRefresh = false;
+  const retryCount = requests;
+  await retry.click();
+  await retry.waitFor({ state: 'detached' });
+  assert.ok(requests > retryCount);
   assert.equal(await item(55).locator('.message-check').isChecked(), true);
   await page.close();
   for (let i = 0; i < 40 && !stopped; i++) await new Promise(resolve => setTimeout(resolve, 50));
