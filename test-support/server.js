@@ -192,6 +192,7 @@ export async function createServer({
         : params.has('beforeUid') ? { cursor: boundary } : {};
       const sync = params.get('fast') === '1' ? {
         validity: params.get('validity') || '',
+        ...(params.has('afterUid') ? { afterUid: Number(params.get('afterUid')), previousTotal: Number(params.get('previousTotal')) } : {}),
         known: params.get('known')?.split(','),
         previews: params.get('previews')?.split(','),
       } : null;

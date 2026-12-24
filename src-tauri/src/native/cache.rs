@@ -194,6 +194,9 @@ impl Cache {
                 if !row.is_object() {
                     continue;
                 }
+                if p["hasAttachments"].is_boolean() {
+                    row["hasAttachments"] = p["hasAttachments"].clone();
+                }
                 row["snippet"] = p["snippet"].clone();
                 row["previewLoaded"] = json!(true);
                 self.put(id, f, "header", &slot(uid), &row)?;
@@ -201,6 +204,18 @@ impl Cache {
             return Ok(());
         }
         let rows = r["messages"].as_array().ok_or("messages")?;
+        let delta = r["incremental"] == true;
+        if delta
+            && (!same
+                || previous.last().copied() != r["afterUid"].as_u64()
+                || old["total"] != r["previousTotal"]
+                || old["total"]
+                    .as_u64()
+                    .and_then(|n| n.checked_add(rows.len() as u64))
+                    != r["total"].as_u64())
+        {
+            return Ok(());
+        }
         if boundary > 0 && !previous.contains(&boundary) {
             return Ok(());
         }
@@ -213,7 +228,7 @@ impl Cache {
         let mut kept: BTreeSet<_> = previous
             .iter()
             .copied()
-            .filter(|&u| (boundary > 0 && u >= boundary) || (tail && u < next))
+            .filter(|&u| delta || (boundary > 0 && u >= boundary) || (tail && u < next))
             .collect();
         for item in rows {
             kept.insert(item["uid"].as_u64().ok_or("uid")?);
@@ -404,6 +419,22 @@ mod tests {
         cache.db.execute_batch(SCHEMA).unwrap();
         cache.call("resize", &json!([100])).unwrap();
         cache
+    }
+    #[test]
+    fn delta_preserves_tail_and_rejects_stale_boundary() {
+        let mut c = fixture();
+        c.call(
+            "saveList",
+            &json!(["a","INBOX",{"validity":"v","total":2,"messages":[{"uid":1},{"uid":4}]}]),
+        )
+        .unwrap();
+        for uid in [7, 9] {
+            c.call("saveList",&json!(["a","INBOX",{"validity":"v","incremental":true,"afterUid":4,"previousTotal":2,"total":3,"messages":[{"uid":uid}]}])).unwrap();
+        }
+        assert_eq!(
+            c.call("snapshot", &json!(["a", "INBOX", 10, 0])).unwrap()["list"]["messages"],
+            json!([{"uid":7},{"uid":4},{"uid":1}])
+        );
     }
     #[test]
     fn old_snapshot_and_incremental_pages() {

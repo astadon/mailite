@@ -198,6 +198,7 @@ let accountMenuAnchor = null;
 
 
 let realtimeAvailable = false;
+let progressiveFolders = false;
 const listening = new Set();
 const verifiedAt = new Map();
 const retryAfter = new Map();
@@ -242,12 +243,19 @@ async function reconnectMail(manual = false, alreadyReset = false) {
   } finally { reconnecting = false; }
 }
 
-function checkUnreadWhileReading(id) {
-  if (unreadChecks.has(id)) return;
+function syncInboxUnread(id) {
+  if (unreadChecks.has(id) || flagMutationsInFlight) {
+    pendingUnread.add(id);
+    return;
+  }
   const version = mailboxVersion;
   const flags = flagMutationVersion;
   const check = api.listFolders(id, true, liveController?.signal).then(({ folders }) => {
-    if (version !== mailboxVersion || flags !== flagMutationVersion || flagMutationsInFlight) return;
+    if (version !== mailboxVersion) return;
+    if (flags !== flagMutationVersion || flagMutationsInFlight) {
+      pendingUnread.add(id);
+      return;
+    }
     const unread = inboxUnreadFromFolders(folders);
     mailboxCache.updateInboxUnread(id, unread);
     trackInboxUnread(id, unread);
@@ -258,9 +266,22 @@ function checkUnreadWhileReading(id) {
       renderFolders();
       updateDocumentTitle();
     }
-  }).catch(() => {}).finally(() => unreadChecks.delete(id));
+  }).catch(() => {}).finally(() => {
+    unreadChecks.delete(id);
+    flushUnreadChecks();
+  });
   unreadChecks.set(id, check);
 }
+const pendingUnread = new Set();
+function flushUnreadChecks() {
+  if (flagMutationsInFlight) return;
+  for (const id of pendingUnread) {
+    if (unreadChecks.has(id)) continue;
+    pendingUnread.delete(id);
+    if (navigator.onLine && id === state.currentAccountId) syncInboxUnread(id);
+  }
+}
+
 let liveController;
 let liveTimer;
 const pendingChanges = new Map();
@@ -283,37 +304,90 @@ function syncInboxStream(stop = false) {
     clearTimeout(liveTimer);
     liveTimer = null;
     pendingChanges.clear();
+    pendingUnread.clear();
     listening.clear();
     return;
   }
   if (liveController) return;
   liveController = new AbortController();
+  const disconnected = new Set();
   void watchInboxes(liveController.signal, event => {
     if (event.networkChanged) return void reconnectMail(false, true);
     if (event.disconnected) {
-      listening.delete(event.id);
+      if (listening.delete(event.id)) disconnected.add(event.id);
       return;
     }
     listening.add(event.id);
     retryAfter.delete(event.id);
     if (event.ready) verifiedAt.set(event.id, Date.now());
+    if (event.ready && disconnected.delete(event.id)) event.reconcile = true;
     queueInboxChange(event);
-    if (readerPending && !event.ready) checkUnreadWhileReading(event.id);
-  }, () => listening.clear());
+  }, () => {
+    for (const id of listening) disconnected.add(id);
+    listening.clear();
+  });
 }
 
 function queueInboxChange(event) {
   // 同一批 EXISTS 合并一次，连接就绪事件不能覆盖已经收到的新信事件。
-  if (!event.ready || !pendingChanges.has(event.id)) pendingChanges.set(event.id, event);
-  liveTimer ??= setTimeout(flushInboxChanges, 250);
+  const prior = pendingChanges.get(event.id);
+  if (!event.ready || !prior) pendingChanges.set(event.id, { ...event, reconcile: event.reconcile || prior?.reconcile });
+  liveTimer ??= setTimeout(flushInboxChanges, 60);
+}
+
+const inserting = new Set();
+
+async function refreshInbox(id, event) {
+  const folder = state.currentFolder;
+  const validity = state.listCursor?.validity;
+  const previousTotal = state.total;
+  const requestId = messagesRequestId;
+  const signal = listController?.signal;
+  const afterUid = state.messages.reduce((max, row) => Math.max(max, row.uid), 0);
+  const stream = liveController;
+  const version = mailboxVersion;
+  const current = () => liveController === stream && !stream.signal.aborted && version === mailboxVersion &&
+    id === state.currentAccountId && folder === state.currentFolder;
+  inserting.add(id);
+  try {
+    if (!event.reconcile && !event.ready && !prefs.oldest && !state.unreadOnly && !state.flaggedOnly &&
+        validity && afterUid && signal && event.count > previousTotal && event.count <= previousTotal + 50) {
+      const data = await api.listMessages(id, { folder, page: 1, pageSize: state.pageSize, signal,
+        sync: { validity, afterUid, previousTotal, deferStructure: prefs.snippets } }).catch(() => null);
+      if (!current()) return;
+      if (signal.aborted || requestId !== messagesRequestId) {
+        // 翻页中止了增量请求，翻页结束后重新检查，避免丢掉唯一的到信事件。
+        if (state.total < event.count && !pendingChanges.has(id)) queueInboxChange(event);
+        return;
+      }
+      const fresh = data?.messages;
+      if (data?.incremental && validity === data.validity && state.listCursor?.validity === validity &&
+          previousTotal === state.total && fresh?.length && data.total === previousTotal + fresh.length &&
+          fresh.every((row, i) => row.uid > afterUid && (!i || row.uid < fresh[i - 1].uid))) {
+        // Keep the oldest loaded UID as the pagination boundary.
+        state.messages = [...fresh, ...state.messages];
+        state.total = data.total;
+        const head = state.messages.slice(0, state.pageSize);
+        mailboxCache.seed(id, folder, state.pageSize, { messages: head, validity, total: data.total,
+          page: 1, pageSize: state.pageSize, nextBeforeUid: head.at(-1).uid, hasMore: data.total > head.length });
+        if (els.messageList.scrollTop > 1) updateNewMailButton(unseenInsertions + fresh.length);
+        renderMessages({ keepPosition: true });
+        updateLoadMore();
+        rememberMessageContacts(id, fresh);
+        lastSync.set(id, Date.now());
+        verifiedAt.set(id, Date.now());
+        schedulePreviews(id, folder, data, requestId, signal);
+        return;
+      }
+    }
+    if (current()) await loadMessages({ silent: true, live: true, reconcile: event.reconcile || !event.count || event.count <= previousTotal });
+  } finally {
+    inserting.delete(id);
+  }
 }
 
 function flushInboxChanges() {
   liveTimer = null;
-  if (readerPending) {
-    liveTimer = setTimeout(flushInboxChanges, 300);
-    return;
-  }
   const background = new Set();
   for (const [id, event] of pendingChanges) {
     if (!state.accounts.some(account => account.id === id) || prefs.profiles[id]?.sync === false) {
@@ -323,24 +397,26 @@ function flushInboxChanges() {
     if (id !== state.currentAccountId) {
       if (inboxPoll) continue;
       pendingChanges.delete(id);
-      if (event.ready && Date.now() - (lastSync.get(id) || 0) < 2000) continue;
+      if (event.ready && !event.reconcile && Date.now() - (lastSync.get(id) || 0) < 2000) continue;
       mailboxCache.invalidate(id);
       background.add(id);
       continue;
     }
-    if (state.loadingMessages || state.loadingFolders || flagMutationsInFlight) continue;
+    if (state.loadingMessages || inserting.has(id) || (flagMutationsInFlight && (event.reconcile || !(event.count > state.total)))) continue;
     pendingChanges.delete(id);
     const inbox = state.currentFolder.toUpperCase() === 'INBOX' && !state.search;
-    if (event.ready && inbox && !state.unreadOnly && !state.flaggedOnly && state.total === event.count) continue;
-    if (inbox && !document.hidden) void loadMessages({ silent: true, live: true });
-    else {
-      if (inbox) hiddenInboxId = id;
-      mailboxCache.invalidate(id);
+    if (event.ready && !event.reconcile && inbox && !state.unreadOnly && !state.flaggedOnly && state.total === event.count) continue;
+    if (inbox && !document.hidden) {
+      void refreshInbox(id, event);
+      syncInboxUnread(id);
+      continue;
     }
+    if (inbox) hiddenInboxId = id;
+    mailboxCache.invalidate(id);
     void loadFolders({ silent: true, live: true });
   }
   if (background.size) void pollAccountInboxes(undefined, background);
-  if (pendingChanges.size) liveTimer = setTimeout(flushInboxChanges, 300);
+  if (pendingChanges.size) liveTimer = setTimeout(flushInboxChanges, 100);
 }
 
 
@@ -908,10 +984,10 @@ async function handleDelegatedClick(event) {
       await toggleStar();
       break;
     case 'toggle-row-star':
-      await toggleRowStar(Number(target.dataset.uid), target);
+      await toggleRowStar(Number(target.dataset.uid));
       break;
     case 'toggle-row-seen':
-      await toggleRowSeen(Number(target.dataset.uid), target);
+      await toggleRowSeen(Number(target.dataset.uid));
       break;
     case 'toggle-seen':
       await toggleSeen();
@@ -998,6 +1074,7 @@ async function loadAccounts({ selectId = null, initialFolder = null } = {}) {
     localCacheAvailable = data.localCache === true;
     prefetchAvailable = data.prefetch === true;
     realtimeAvailable = data.realtime === true;
+    progressiveFolders = data.progressiveFolders === true;
     syncInboxStream();
     // 清理已删除账户的未读缓存，避免留下无主数据。
     const accountIds = new Set(state.accounts.map((account) => account.id));
@@ -1146,7 +1223,28 @@ function saveFolderPreference(accountId, folderPath) {
   });
 }
 
-async function loadFolders({ silent = false, notify = true, live = false } = {}) {
+async function completeFolderCounts(id, revision, signal, requestId, flags) {
+  try {
+    while (!signal.aborted && id === state.currentAccountId && requestId === foldersRequestId) {
+      const data = await api.listFolders(id, false, signal, { revision });
+      if (signal.aborted || id !== state.currentAccountId || requestId !== foldersRequestId ||
+          data.revision !== revision || flags !== flagMutationVersion || flagMutationsInFlight) return;
+      const byPath = new Map(data.folders.map(row => [row.path, row]));
+      for (const folder of state.folders) {
+        if (folder.path.toUpperCase() === 'INBOX') continue;
+        const row = byPath.get(folder.path);
+        if (Number.isFinite(row?.unread)) {
+          folder.unread = row.unread;
+          folder.messages = row.messages;
+        }
+      }
+      renderFolders();
+      if (!data.more) break;
+    }
+  } catch { /* 保留已显示的文件夹，下次同步补齐剩余未读数。 */ }
+}
+
+async function loadFolders({ silent = false, notify = true, live = false, force = false } = {}) {
   const accountId = state.currentAccountId;
   if (!accountId) return;
   foldersController?.abort();
@@ -1161,9 +1259,10 @@ async function loadFolders({ silent = false, notify = true, live = false } = {})
     if (state.folders.length === 0) renderFolders();
   }
   try {
-    const data = await mailboxCache.refreshFolders(accountId, controller.signal);
+    const data = await mailboxCache.refreshFolders(accountId, controller.signal, progressiveFolders ? { force } : undefined);
     if (requestId !== foldersRequestId || accountId !== state.currentAccountId) return;
     // 加载期间若刚改过标志位，首次进入需重试，静默刷新可直接跳过。
+    if (silent && flagMutationsInFlight) return;
     if (flagVersion !== flagMutationVersion) {
       if (!silent) return loadFolders({ notify: false });
       return;
@@ -1185,6 +1284,7 @@ async function loadFolders({ silent = false, notify = true, live = false } = {})
     }
     lastInboxUnread = unread;
     trackInboxUnread(accountId, unread, { notify });
+    if (data.more && data.revision) void completeFolderCounts(accountId, data.revision, controller.signal, requestId, flagVersion);
     return true;
   } catch (error) {
     if (error?.name === 'AbortError') return;
@@ -1223,14 +1323,7 @@ async function mutateMailbox(operation, accountId, args) {
     mailboxCache.invalidate(accountId);
     throw error;
   }
-  if (operation === api.setFlags || operation === api.batchSetFlags) {
-    mailboxCache.updateFlags(accountId, args.folder, args.uids || [args.uid],
-      operation === api.setFlags ? result : args);
-  } else if (operation === api.markFolderRead) {
-    mailboxCache.updateFlags(accountId, args, null, { seen: true });
-  } else {
-    mailboxCache.invalidate(accountId);
-  }
+  mailboxCache.invalidate(accountId);
   return result;
 }
 
@@ -1245,6 +1338,7 @@ function endFlagMutation() {
   lastFlagMutationAt = Date.now();
   // 结束时再递增一次，让修改期间才发出的静默刷新也失效。
   flagMutationVersion += 1;
+  flushUnreadChecks();
 }
 
 async function autoRefresh() {
@@ -1254,9 +1348,9 @@ async function autoRefresh() {
   // 窗口隐藏时仅在开启系统通知的情况下继续轮询，其余场景保持静止。
   if (!visible && (!prefs.background || !notifyEnabled)) return;
   if (!state.currentAccountId || autoRefreshInFlight) return;
-  if (readerPending) {
+  if (readerPending && state.currentFolder.toUpperCase() !== 'INBOX') {
     if (needsCheck(state.currentAccountId) && prefs.profiles[state.currentAccountId]?.sync !== false) {
-      checkUnreadWhileReading(state.currentAccountId);
+      syncInboxUnread(state.currentAccountId);
     }
     return;
   }
@@ -1552,10 +1646,7 @@ function pollAccountInboxes(firstPage, only) {
   let warm = 0;
   async function worker() {
     while (next < others.length && !controller.signal.aborted) {
-      if (readerPending) {
-        await new Promise(resolve => setTimeout(resolve, 200));
-        continue;
-      }
+      // 其他账户的未读检查不占用当前正文连接。只有预热需要让路。
       await check(others[next++]);
     }
     await firstPage;
@@ -2282,7 +2373,7 @@ async function removeAccount(accountId) {
 
 /* ---------------- 邮件列表 ---------------- */
 
-async function loadMessages({ page = 1, append = false, silent = false, restore = false, live = false } = {}) {
+async function loadMessages({ page = 1, append = false, silent = false, restore = false, live = false, reconcile = false } = {}) {
   const accountId = state.currentAccountId;
   if (!accountId) return;
 
@@ -2361,7 +2452,7 @@ async function loadMessages({ page = 1, append = false, silent = false, restore 
       return;
     }
     const signal = listController.signal;
-    const merged = live && fast && mergeInboxHead(first, state);
+    const merged = live && !reconcile && fast && mergeInboxHead(first, state);
     const refreshRange = (inPlace && (state.page > 1 || state.messages.length > state.pageSize)) || (live && state.messages.length > 0);
     const data = merged || (refreshRange
       ? await refreshLoadedPages(first, state.messages, state.listCursor, (number, headerPage) => {
@@ -2379,7 +2470,7 @@ async function loadMessages({ page = 1, append = false, silent = false, restore 
     if (folder.toUpperCase() === 'INBOX' && !search && !unreadOnly && !flaggedOnly) verifiedAt.set(accountId, Date.now());
     // 静默刷新发出后若发生了标志位修改，丢弃这份旧快照。
     if (flagVersion !== flagMutationVersion) {
-      if (live && liveController) queueInboxChange({ id: accountId });
+      if (live && liveController) queueInboxChange({ id: accountId, reconcile: true });
       if (silent) return;
       // 加载期间本地状态已变，旧页可能包含已被移动的邮件。
       return loadMessages({ page: append ? state.nextPage : page, append });
@@ -2391,6 +2482,13 @@ async function loadMessages({ page = 1, append = false, silent = false, restore 
     }
     if (flaggedOnly) {
       for (const message of received) message.flagged = true;
+    }
+    const pending = flagQueues.get(JSON.stringify([accountId, folder, data.validity]));
+    if (pending) for (const row of received) {
+      for (const field of ['seen', 'flagged']) {
+        const entry = pending.fields.get(field + ':' + row.uid);
+        if (entry) row[field] = entry.desired;
+      }
     }
     const oldValidity = state.listCursor?.validity || previous?.validity;
     if (oldValidity && data.validity && oldValidity !== data.validity) {
@@ -2414,8 +2512,21 @@ async function loadMessages({ page = 1, append = false, silent = false, restore 
       const count = received.filter(row => row.uid > highest).length;
       if (count) updateNewMailButton(unseenInsertions + count);
     } else if (!append && !silent) updateNewMailButton();
+    // 完整核对覆盖了先前可见的 UID 范围，才可判定当前邮件已被其他客户端移走。
+    if (live && reconcile && !search && !unreadOnly && !flaggedOnly && state.selectedUid != null &&
+        state.messages.some(row => row.uid === state.selectedUid) &&
+        !received.some(row => row.uid === state.selectedUid)) closeReader();
     const rows = append ? state.messages : [];
     Object.assign(state, mergePage(rows, received, data, page, state.pageSize));
+    if (live && state.currentMessage) {
+      const selected = received.find(row => row.uid === state.currentMessage.uid);
+      if (selected) {
+        state.currentMessage.seen = !!selected.seen;
+        state.currentMessage.flagged = !!selected.flagged;
+        updateReaderSeenButton(selected.seen);
+        updateReaderStarButton(selected.flagged);
+      }
+    }
     rememberMessageContacts(accountId, received);
     if (silent && state.checkedUids.size) {
       const visibleUids = new Set(state.messages.map((message) => message.uid));
@@ -2496,7 +2607,7 @@ function schedulePreviews(id, folder, data, requestId, signal) {
         sync: { validity: data.validity, previews: pending.map(row => row.uid) },
       });
       if (signal.aborted || requestId !== messagesRequestId) return;
-      for (const { uid, snippet } of result.previews) {
+      for (const { uid, snippet, hasAttachments } of result.previews) {
         const row = data.messages.find(item => item.uid === uid);
         if (!row) continue;
         row.previewLoaded = true;
@@ -2505,7 +2616,12 @@ function schedulePreviews(id, folder, data, requestId, signal) {
         if (!visible) continue;
         visible.previewLoaded = true;
         visible.snippet = snippet;
-        const line = els.messageList.querySelector(`li[data-uid="${uid}"] .message-line2`);
+        const item = els.messageList.querySelector(`li[data-uid="${uid}"]`);
+        if (typeof hasAttachments === 'boolean') {
+          row.hasAttachments = visible.hasAttachments = hasAttachments;
+          if (item) syncAttachmentMark(item, visible);
+        }
+        const line = item?.querySelector('.message-line2');
         if (line && snippet && !line.querySelector('.message-snippet')) appendSnippet(line, snippet);
       }
     } catch {
@@ -2663,6 +2779,7 @@ function renderMessages({ appendFrom, keepPosition = false } = {}) {
           item.classList.contains('is-flagged') !== Boolean(message.flagged)) {
         updateMessageDom(message, item);
       }
+      syncAttachmentMark(item, message);
       const time = item.querySelector('.message-time');
       const label = formatListTime(message.date);
       if (time.textContent !== label) time.textContent = label;
@@ -2673,6 +2790,23 @@ function renderMessages({ appendFrom, keepPosition = false } = {}) {
   }
   updateBatchBar();
   updateListMeta();
+}
+
+function createAttachmentMark() {
+  const mark = document.createElement('span');
+  mark.className = 'message-attachment';
+  mark.title = '含附件';
+  mark.setAttribute('aria-hidden', 'true');
+  mark.append(createPaperclipIcon());
+  return mark;
+}
+
+function syncAttachmentMark(item, message) {
+  const mark = item.querySelector('.message-attachment');
+  if (Boolean(mark) === Boolean(message.hasAttachments)) return;
+  if (mark) mark.remove();
+  else item.querySelector('.message-marks').prepend(createAttachmentMark());
+  updateMessageDom(message, item);
 }
 
 function createMessageRow(message, outgoing) {
@@ -2743,14 +2877,7 @@ function createMessageRow(message, outgoing) {
 
   const marks = document.createElement('span');
   marks.className = 'message-marks';
-  if (message.hasAttachments) {
-    const attachment = document.createElement('span');
-    attachment.className = 'message-attachment';
-    attachment.title = '含附件';
-    attachment.setAttribute('aria-hidden', 'true');
-    attachment.append(createPaperclipIcon());
-    marks.append(attachment);
-  }
+  if (message.hasAttachments) marks.append(createAttachmentMark());
   const flag = document.createElement('span');
   flag.className = 'message-flag';
   const star = createSvgIcon(ACTION_ICON_PATHS.star, 14);
@@ -3256,33 +3383,31 @@ function openMessage(uid, { keyboard = false, preview = null, force = false, rem
   state.activeUid = uid;
   updateSelectionInList();
   updateActiveInList();
-  const options = { folder, uid, signal: readerController.signal, allowRemoteImages: remote, peek: prefs.seenDelay !== 0 };
+  const options = { folder, uid, signal: readerController.signal, allowRemoteImages: remote, peek: true };
   const row = state.messages.find(item => item.uid === uid);
   const summary = row || preview;
   options.force = force;
   options.validity = row ? state.listCursor?.validity : undefined;
   options.compact = summary?.size > 0 && summary.size <= 65536 && !summary.hasAttachments;
-  if (restoring) options.peek = true;
   const started = performance.now();
   const cached = readerCache.getCached(accountId, options, summary);
   if (!cached) renderReaderLoading(summary);
 
   async function load() {
     navigationTimer = null;
+    if (!restoring && !force && row && !row.seen && prefs.seenDelay === 0 && navigator.onLine) {
+      void writeFlags([uid], 'seen', true);
+    }
     try {
       const message = cached || await readerCache.read(accountId, options, summary);
       if (requestId !== messageRequestId || accountId !== state.currentAccountId ||
           folder !== state.currentFolder || state.selectedUid !== uid) return;
       rememberMessageParticipants(accountId, message);
       const listed = state.messages.find(item => item.uid === uid);
-      if (message.seen && !listed && !summary?.seen) {
-        flagMutationVersion++;
-        mailboxCache.updateFlags(accountId, folder, [uid], { seen: true });
-        void loadFolders({ silent: true, notify: false });
-      } else if (message.seen && listed && !listed.seen) {
-        flagMutationVersion++;
-        mailboxCache.updateFlags(accountId, folder, [uid], { seen: true });
-        markMessageSeenLocally(uid, true);
+      // A delayed PEEK response must never overwrite a newer user action.
+      if (listed || row) {
+        message.seen = !!(listed || row).seen;
+        message.flagged = !!(listed || row).flagged;
       }
       message.validity = options.validity;
       renderReader(message);
@@ -3290,8 +3415,8 @@ function openMessage(uid, { keyboard = false, preview = null, force = false, rem
         const source = cached ? 'memory' : message.fromCache ? 'disk' : 'network';
         recordRead(accountId, performance.now() - started, source);
       }
-      if (!restoring && message.fromCache && !message.seen && prefs.seenDelay === 0 && navigator.onLine) {
-        void toggleSeen({ automatic: true });
+      if (!restoring && !force && !row && !message.seen && prefs.seenDelay === 0 && navigator.onLine) {
+        void toggleSeen();
       } else if (!restoring) scheduleSeen();
       const index = state.messages.findIndex(item => item.uid === uid);
       if (index >= 0) planPrefetch([state.messages[index + 1], state.messages[index - 1]]);
@@ -3301,8 +3426,8 @@ function openMessage(uid, { keyboard = false, preview = null, force = false, rem
     }
   }
 
-  // 取正文会在服务器上标记已读。连续按键只取停留的那一封，点击和命中缓存立即显示。
-  if (keyboard && !cached) {
+  // 连续按键只对停留的那一封发起读信和已读请求。
+  if (keyboard) {
     navigationTimer = setTimeout(load, 110);
     return;
   }
@@ -3334,22 +3459,114 @@ function pruneFilteredMessages(uids) {
   if (hidden.length > 0) removeMessagesFromList(hidden);
 }
 
-function markMessageSeenLocally(uid, seen) {
-  const message = state.messages.find((item) => item.uid === uid);
-  if (!message || message.seen === seen) return;
-  message.seen = seen;
-  const folder = state.folders.find((item) => item.path === state.currentFolder);
-  if (folder && Number.isFinite(folder.unread)) {
-    folder.unread = Math.max(0, folder.unread + (seen ? -1 : 1));
-    renderFolders();
-    const unread = inboxUnreadCount();
-    lastInboxUnread = unread;
-    updateDocumentTitle();
-    // 本地切换已读不是新邮件，只同步未读缓存，不触发系统通知。
-    trackInboxUnread(state.currentAccountId, unread, { notify: false });
+// A mailbox serializes its writes. Each field keeps its last confirmed value
+// so that two failed toggles never roll back to an unconfirmed intermediate state.
+const flagQueues = new Map();
+function paintFlags(uids, field, values, allUnread) {
+  const folder = state.folders.find(f => f.path === state.currentFolder);
+  let delta = 0;
+  for (const row of state.messages) {
+    if (!uids.has(row.uid)) continue;
+    const value = values.get(row.uid);
+    if (field === 'seen' && !!row.seen !== value) delta += value ? -1 : 1;
+    row[field] = value;
+    updateMessageDom(row);
   }
-  updateMessageDom(message);
-  if (seen) pruneFilteredMessages([uid]);
+  if (state.checkedUids.size && field === 'flagged') updateBatchBar();
+  const current = state.currentMessage;
+  if (current && uids.has(current.uid)) {
+    if (field === 'seen' && !state.messages.some(row => row.uid === current.uid) &&
+        !!current.seen !== values.get(current.uid)) delta += values.get(current.uid) ? -1 : 1;
+    current[field] = values.get(current.uid);
+    if (field === 'seen') updateReaderSeenButton(current.seen);
+    else updateReaderStarButton(current.flagged);
+  }
+  if (folder && field === 'seen' && (delta || allUnread != null)) {
+    if (allUnread != null) folder.unread = allUnread;
+    else if (Number.isFinite(folder.unread)) folder.unread = Math.max(0, folder.unread + delta);
+    renderFolders();
+    lastInboxUnread = inboxUnreadCount();
+    updateDocumentTitle();
+    trackInboxUnread(state.currentAccountId, lastInboxUnread, { notify: false });
+  }
+}
+
+function writeFlags(ids, field, value, { batch = false, all = false } = {}) {
+  const id = state.currentAccountId, folder = state.currentFolder;
+  const validity = state.listCursor?.validity || state.currentMessage?.validity;
+  const key = JSON.stringify([id, folder, validity]);
+  const queue = flagQueues.get(key) || { tail: Promise.resolve(), fields: new Map() };
+  flagQueues.set(key, queue);
+  const uids = new Set(ids);
+  const rows = new Map(state.messages.map(row => [row.uid, row]));
+  const entries = new Map();
+  const offList = ids.some(uid => !rows.has(uid));
+  const originalCount = state.folders.find(f => f.path === folder)?.unread;
+  for (const uid of uids) {
+    const row = rows.get(uid) || (state.currentMessage?.uid === uid && state.currentMessage);
+    const slot = field + ':' + uid;
+    const entry = queue.fields.get(slot) || { confirmed: !!row?.[field], pending: 0 };
+    entry.pending++;
+    entry.desired = value;
+    entries.set(uid, entry);
+    queue.fields.set(slot, entry);
+  }
+  if (field === 'seen' && uids.has(state.selectedUid)) {
+    clearTimeout(seenTimer);
+    waitingToRead = null;
+  }
+  beginFlagMutation();
+  paintFlags(uids, field, new Map(ids.map(uid => [uid, value])), all ? 0 : undefined);
+  mailboxCache.updateFlags(id, folder, all ? null : ids, { [field]: value });
+  const run = async () => {
+    let failure, result;
+    try {
+      result = all ? await api.markFolderRead(id, folder, validity)
+        : await (batch ? api.batchSetFlags : api.setFlags)(id, {
+          folder, validity, ...(batch ? { uids: ids } : { uid: ids[0] }), [field]: value,
+        });
+    } catch (error) { failure = error; }
+    const final = new Map();
+    for (const [uid, entry] of entries) {
+      if (!failure) entry.confirmed = !batch && !all && typeof result?.[field] === 'boolean' ? result[field] : value;
+      if (--entry.pending === 0) {
+        final.set(uid, entry.confirmed);
+        queue.fields.delete(field + ':' + uid);
+      }
+    }
+    const active = id === state.currentAccountId && folder === state.currentFolder &&
+      (!validity || !state.listCursor || validity === state.listCursor.validity);
+    if (failure || !active) {
+      if (!active && failure && field === 'seen' && folder.toUpperCase() === 'INBOX' && liveController) {
+        queueInboxChange({ id, reconcile: true });
+      }
+      mailboxCache.invalidate(id);
+      forgetViews(id);
+    } else {
+      for (const flag of [true, false]) {
+        const changed = [...final.keys()].filter(uid => final.get(uid) === flag);
+        if (changed.length) mailboxCache.updateFlags(id, folder, changed, { [field]: flag });
+      }
+    }
+    if (active) {
+      paintFlags(new Set(final.keys()), field, final, all && failure ? originalCount : undefined);
+      pruneFilteredMessages([...final.keys()]);
+      if (offList || all || (failure && batch)) queue.refreshFolders = true;
+      if (all && !failure && state.unreadOnly && !state.loadingMessages) queue.refreshUnreadList = true;
+      if (failure) toast('同步失败：' + failure.message, 'error');
+    }
+    return !failure;
+  };
+  const task = queue.tail.then(run, run).finally(() => {
+    endFlagMutation();
+    if (queue.tail === task) {
+      flagQueues.delete(key);
+      if (queue.refreshUnreadList && id === state.currentAccountId && folder === state.currentFolder && state.unreadOnly) void loadMessages({ silent: true });
+      if (queue.refreshFolders && id === state.currentAccountId) void loadFolders({ silent: true, notify: false });
+    }
+  });
+  queue.tail = task;
+  return task;
 }
 
 function createReaderToolbar(message, { pending = false } = {}) {
@@ -3994,123 +4211,24 @@ function clearReader() {
   closeReader();
 }
 
-async function toggleStar() {
-  const version = mailboxVersion;
+function toggleStar() {
   const message = state.currentMessage;
-  if (!message) return;
-  beginFlagMutation();
-  try {
-    const result = await mutateMailbox(api.setFlags, state.currentAccountId, {
-      folder: message.folder || state.currentFolder,
-      uid: message.uid,
-      flagged: !message.flagged,
-    });
-    if (version !== mailboxVersion) return;
-    message.flagged = Boolean(result?.flagged);
-    const listMessage = state.messages.find((item) => item.uid === message.uid);
-    if (listMessage) listMessage.flagged = message.flagged;
-    updateMessageDom({ ...message, uid: message.uid });
-    if (state.currentMessage === message) updateReaderStarButton(message.flagged);
-    pruneFilteredMessages([message.uid]);
-    toast(message.flagged ? '已加星标' : '已取消星标', 'success');
-  } catch (error) {
-    toast(`操作失败：${error.message}`, 'error');
-  } finally {
-    endFlagMutation();
-  }
+  if (message) return writeFlags([message.uid], 'flagged', !message.flagged);
 }
 
-/** 列表行悬停快捷星标：不必打开邮件即可加星 / 取消。 */
-async function toggleRowStar(uid, button = null) {
-  const version = mailboxVersion;
-  const message = state.messages.find((item) => item.uid === uid);
-  if (!message || !state.currentAccountId) return;
-  if (button) button.disabled = true;
-  beginFlagMutation();
-  try {
-    const result = await mutateMailbox(api.setFlags, state.currentAccountId, {
-      folder: state.currentFolder,
-      uid,
-      flagged: !message.flagged,
-    });
-    if (version !== mailboxVersion) return;
-    // 请求期间列表可能被静默刷新替换，按 UID 取当前对象，避免用旧引用覆盖新状态。
-    const current = state.messages.find((item) => item.uid === uid) || message;
-    current.flagged = Boolean(result?.flagged);
-    if (state.currentMessage && state.currentMessage.uid === uid) {
-      state.currentMessage.flagged = current.flagged;
-      updateReaderStarButton(current.flagged);
-    }
-    updateMessageDom(current);
-    updateBatchBar();
-    pruneFilteredMessages([uid]);
-  } catch (error) {
-    toast(`操作失败：${error.message}`, 'error');
-  } finally {
-    if (button) button.disabled = false;
-    endFlagMutation();
-  }
+function toggleRowStar(uid) {
+  const row = state.messages.find(item => item.uid === uid);
+  if (row) return writeFlags([uid], 'flagged', !row.flagged);
 }
 
-/** 列表行悬停快捷已读切换，同步文件夹未读数与阅读区状态。 */
-async function toggleRowSeen(uid, button = null) {
-  const version = mailboxVersion;
-  const message = state.messages.find((item) => item.uid === uid);
-  if (!message || !state.currentAccountId) return;
-  if (button) button.disabled = true;
-  beginFlagMutation();
-  try {
-    const result = await mutateMailbox(api.setFlags, state.currentAccountId, {
-      folder: state.currentFolder,
-      uid,
-      seen: !message.seen,
-    });
-    if (version !== mailboxVersion) return;
-    const seen = Boolean(result?.seen);
-    // 静默刷新可能已替换列表对象，用当前对象同步，避免旧引用把行状态改回去。
-    const current = state.messages.find((item) => item.uid === uid) || message;
-    if (current.seen !== seen) markMessageSeenLocally(uid, seen);
-    if (state.currentMessage && state.currentMessage.uid === uid) {
-      state.currentMessage.seen = seen;
-      updateReaderSeenButton(seen);
-    }
-    updateMessageDom(current);
-  } catch (error) {
-    toast(`操作失败：${error.message}`, 'error');
-  } finally {
-    if (button) button.disabled = false;
-    endFlagMutation();
-  }
+function toggleRowSeen(uid) {
+  const row = state.messages.find(item => item.uid === uid);
+  if (row) return writeFlags([uid], 'seen', !row.seen);
 }
 
-async function toggleSeen({ automatic = false } = {}) {
-  waitingToRead = null;
-  clearTimeout(seenTimer);
-  const version = mailboxVersion;
+function toggleSeen() {
   const message = state.currentMessage;
-  if (!message) return;
-  beginFlagMutation();
-  try {
-    const result = await mutateMailbox(api.setFlags, state.currentAccountId, {
-      folder: message.folder || state.currentFolder,
-      uid: message.uid,
-      seen: !message.seen,
-    });
-    if (version !== mailboxVersion) return;
-    message.seen = Boolean(result?.seen);
-    const listMessage = state.messages.find((item) => item.uid === message.uid);
-    if (listMessage && listMessage.seen !== message.seen) {
-      markMessageSeenLocally(message.uid, message.seen);
-    }
-    if (!listMessage) void loadFolders({ silent: true, notify: false });
-    if (state.currentMessage === message) updateReaderSeenButton(message.seen);
-    pruneFilteredMessages([message.uid]);
-    if (!automatic) toast(message.seen ? '已标记为已读' : '已标记为未读', 'success');
-  } catch (error) {
-    toast(`操作失败：${error.message}`, 'error');
-  } finally {
-    endFlagMutation();
-  }
+  if (message) return writeFlags([message.uid], 'seen', !message.seen);
 }
 
 function updateReaderStarButton(flagged) {
@@ -5833,38 +5951,14 @@ async function markAllRead() {
   if (!confirmed || version !== mailboxVersion) return;
 
   const button = els.markAllRead;
-  const original = button.textContent;
   button.disabled = true;
-  button.textContent = '处理中…';
-  beginFlagMutation();
+  const ids = new Set(state.messages.map(row => row.uid));
+  if (state.currentMessage) ids.add(state.currentMessage.uid);
   try {
-    await mutateMailbox(api.markFolderRead, state.currentAccountId, state.currentFolder);
-    if (version !== mailboxVersion) return;
-    for (const message of state.messages) {
-      if (!message.seen) {
-        message.seen = true;
-        updateMessageDom(message);
-      }
+    if (await writeFlags([...ids], 'seen', true, { all: true }) && version === mailboxVersion) {
+      toast('当前文件夹已全部标为已读', 'success');
     }
-    if (state.currentMessage) {
-      state.currentMessage.seen = true;
-      updateReaderSeenButton(true);
-    }
-    if (folder) folder.unread = 0;
-    renderFolders();
-    lastInboxUnread = inboxUnreadCount();
-    updateDocumentTitle();
-    await loadFolders();
-    // 只看未读时全部已读，列表应按最新筛选结果清空。
-    if (version === mailboxVersion && state.unreadOnly) await loadMessages({ page: 1 });
-    toast('当前文件夹已全部标为已读', 'success');
-  } catch (error) {
-    toast(`标记已读失败：${error.message}`, 'error');
-  } finally {
-    button.disabled = false;
-    button.textContent = original;
-    endFlagMutation();
-  }
+  } finally { button.disabled = false; }
 }
 
 function setBatchBusy(busy) {
@@ -5873,79 +5967,24 @@ function setBatchBusy(busy) {
   }
 }
 
-async function batchSetSeen(seen) {
+async function batchFlags(field, value) {
+  if (!state.currentAccountId || !state.checkedUids.size) return;
   const version = mailboxVersion;
-  if (!state.currentAccountId || state.checkedUids.size === 0) return;
-  const uids = [...state.checkedUids];
+  const ids = [...state.checkedUids];
   setBatchBusy(true);
-  beginFlagMutation();
   try {
-    await mutateMailbox(api.batchSetFlags, state.currentAccountId, {
-      folder: state.currentFolder,
-      uids,
-      seen,
-    });
-    if (version !== mailboxVersion) return;
-    const affected = new Set(uids);
-    for (const message of state.messages) {
-      if (affected.has(message.uid)) message.seen = seen;
+    if (await writeFlags(ids, field, value, { batch: true }) && version === mailboxVersion) {
+      if (field === 'seen') for (const uid of ids) state.checkedUids.delete(uid);
+      const action = field === 'seen' ? (value ? '标为已读' : '标为未读') : (value ? '加星标' : '取消星标');
+      toast(`已为 ${ids.length} 封邮件${action}`, 'success');
+      renderMessages({ keepPosition: true });
     }
-    if (state.currentMessage && affected.has(state.currentMessage.uid)) {
-      state.currentMessage.seen = seen;
-      updateReaderSeenButton(seen);
-    }
-    for (const uid of uids) state.checkedUids.delete(uid);
-    pruneFilteredMessages(uids);
-    renderMessages();
-    await loadFolders({ silent: true, notify: false });
-    toast(`已将 ${uids.length} 封邮件标为${seen ? '已读' : '未读'}`, 'success');
-  } catch (error) {
-    toast(`批量操作失败：${error.message}`, 'error');
-  } finally {
-    setBatchBusy(false);
-    endFlagMutation();
-  }
+  } finally { setBatchBusy(false); }
 }
 
-async function batchToggleStar() {
-  const version = mailboxVersion;
-  if (!state.currentAccountId || state.checkedUids.size === 0) return;
-  const uids = [...state.checkedUids];
-  const affected = new Set(uids);
-  const selected = state.messages.filter((message) => affected.has(message.uid));
-  const flagged = !selected.every((message) => message.flagged);
-
-  setBatchBusy(true);
-  beginFlagMutation();
-  try {
-    await mutateMailbox(api.batchSetFlags, state.currentAccountId, {
-      folder: state.currentFolder,
-      uids,
-      flagged,
-    });
-    if (version !== mailboxVersion) return;
-    for (const message of state.messages) {
-      if (affected.has(message.uid)) message.flagged = flagged;
-    }
-    if (state.currentMessage && affected.has(state.currentMessage.uid)) {
-      state.currentMessage.flagged = flagged;
-      updateReaderStarButton(flagged);
-    }
-    for (const message of state.messages) {
-      if (affected.has(message.uid)) updateMessageDom(message);
-    }
-    updateBatchBar();
-    pruneFilteredMessages(uids);
-    toast(
-      flagged ? `已为 ${uids.length} 封邮件加星标` : `已取消 ${uids.length} 封邮件的星标`,
-      'success',
-    );
-  } catch (error) {
-    toast(`批量操作失败：${error.message}`, 'error');
-  } finally {
-    setBatchBusy(false);
-    endFlagMutation();
-  }
+function batchSetSeen(seen) { return batchFlags('seen', seen); }
+function batchToggleStar() {
+  return batchFlags('flagged', state.messages.some(row => state.checkedUids.has(row.uid) && !row.flagged));
 }
 
 async function batchDeleteMessages() {
@@ -6059,7 +6098,7 @@ async function refreshAll() {
   els.refreshBtn.disabled = true;
   els.refreshBtn.setAttribute('aria-busy', 'true');
   try {
-    await Promise.all([loadMessages({ page: 1, restore: true }), loadFolders()]);
+    await Promise.all([loadMessages({ page: 1, restore: true }), loadFolders({ force: true })]);
   } finally {
     els.refreshBtn.disabled = false;
     els.refreshBtn.removeAttribute('aria-busy');

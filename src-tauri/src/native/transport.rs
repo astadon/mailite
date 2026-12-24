@@ -291,11 +291,14 @@ pub fn connect(s: &Service, a: &PublicAccount, password: &str, o: &Value) -> Res
         .login(&a.email, password)
         .map_err(|_| "IMAP 登录失败，请检查授权码和 IMAP 设置。")?;
     if matches!(a.provider.as_str(), "163" | "126") {
-        let _ = session.run_command_and_check_ok(
-            r#"ID ("name" "Mailite" "version" "0.4.0" "vendor" "Mailite")"#,
-        );
+        let _ = session.run_command_and_check_ok(&format!(
+            r#"ID ("name" "Mailite" "version" "{}" "vendor" "Mailite")"#,
+            env!("CARGO_PKG_VERSION")
+        ));
     }
-    s.stats.lock().unwrap()[&a.id] = json!({"route":route,"elapsed":now.elapsed().as_millis()});
+    let mut stats = s.stats.lock().unwrap();
+    stats[&a.id]["route"] = json!(route);
+    stats[&a.id]["elapsed"] = json!(now.elapsed().as_millis());
     Ok(session)
 }
 fn compose(a: &PublicAccount, v: &Value, files: Files) -> Result<Message> {

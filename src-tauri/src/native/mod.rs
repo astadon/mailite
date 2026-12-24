@@ -3,6 +3,7 @@ mod api;
 mod inbox;
 mod messages;
 mod parts;
+mod pool;
 mod transport;
 use crate::config::{ConfigStore, PublicAccount};
 use std::collections::HashMap;
@@ -40,7 +41,8 @@ struct Service {
     generation: AtomicU64,
     network: AtomicU64,
     stats: Mutex<Value>,
-    pool: Mutex<HashMap<String, (std::time::Instant, transport::Session)>>,
+    pool: Mutex<HashMap<(String, pool::Lane), pool::Connection>>,
+    directories: Mutex<HashMap<String, messages::Directory>>,
     csrf: String,
     cache: Mutex<Option<cache::Cache>>,
 }
@@ -215,6 +217,7 @@ pub fn start(port: u16, public: PathBuf, store: Store) -> Result<Gateway, String
         network: AtomicU64::new(0),
         stats: Mutex::new(json!({})),
         pool: Mutex::new(HashMap::new()),
+        directories: Mutex::new(HashMap::new()),
         csrf: token()?,
         cache: Mutex::new(Some(cache)),
     });

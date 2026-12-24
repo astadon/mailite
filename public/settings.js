@@ -395,6 +395,13 @@ export function openSettings(ctx) {
               const routes = { direct: '直连|Direct', proxy: '代理|Proxy', fallback: '备用代理|Fallback proxy' };
               parts.push(tr(routes[connection.route]) + ' ' + connection.elapsed + ' ms');
             }
+            if (connection?.requests) {
+              parts.push(tr('连接复用|Connection reuse') + ' ' + Math.round(100 * connection.reused / connection.requests) + '%');
+              parts.push(tr('重连|Reconnects') + ' ' + connection.reconnects);
+              for (const [key, label] of [['listMs','列表|List'],['writeMs','写入|Write'],['folderMs','目录|Folders']]) {
+                if (Number.isFinite(connection[key])) parts.push(tr(label) + ' ' + connection[key] + ' ms');
+              }
+            }
             if (connection?.issue) parts.push(connection.issue);
             if (reads) {
               parts.push(tr('平均读信|Average read') + ' ' + reads.average + ' ms');

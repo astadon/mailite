@@ -40,7 +40,9 @@ pub fn stream(s: Arc<Service>) -> Response {
 fn listen(s: Arc<Service>, a: PublicAccount, o: Value, epoch: u64, tx: Sender) {
     let current = || !tx.is_closed() && s.network.load(Ordering::Acquire) == epoch;
     let send = |v: Value| current() && tx.blocking_send(Ok(format!("{v}\n"))).is_ok();
+    let mut backoff = 3;
     while current() {
+        let started = std::time::Instant::now();
         let Ok((_, secret)) = s.store.lock().unwrap().credentials(&a.id) else {
             return;
         };
@@ -56,8 +58,15 @@ fn listen(s: Arc<Service>, a: PublicAccount, o: Value, epoch: u64, tx: Sender) {
                             .timeout(Duration::from_secs(45))
                             .keepalive(false)
                             .wait_while(|event| {
-                                if let imap::types::UnsolicitedResponse::Exists(count) = event {
-                                    send(json!({"id":a.id,"count":count}));
+                                use imap::types::UnsolicitedResponse::*;
+                                match event {
+                                    Exists(count) => {
+                                        send(json!({"id":a.id,"count":count}));
+                                    }
+                                    Fetch { .. } | Expunge(_) | Vanished { .. } => {
+                                        send(json!({"id":a.id,"reconcile":true}));
+                                    }
+                                    _ => {}
                                 }
                                 current()
                             });
@@ -71,11 +80,15 @@ fn listen(s: Arc<Service>, a: PublicAccount, o: Value, epoch: u64, tx: Sender) {
         if !send(json!({"id":a.id,"disconnected":true})) {
             return;
         }
-        for _ in 0..30 {
+        if started.elapsed() > Duration::from_secs(60) {
+            backoff = 3;
+        }
+        for _ in 0..backoff {
             if !current() {
                 return;
             }
             std::thread::sleep(Duration::from_secs(1));
         }
+        backoff = (backoff * 2).min(60);
     }
 }

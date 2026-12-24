@@ -90,12 +90,12 @@ export function createMailboxCache(api, now = Date.now, ttl = 300_000) {
       if (entry && now() - entry.time < 60_000) return entry.folders;
       directory.delete(id);
     },
-    refreshFolders(id, signal) {
+    refreshFolders(id, signal, options) {
       const version = versions.get(id);
       // 可取消的前台请求不能复用旧的 singleFlight，否则旧账号的 AbortError
       // 可能被刚切回的同一账号复用。
       if (signal) {
-        return api.listFolders(id, false, signal).then(data => {
+        return api.listFolders(id, false, signal, options).then(data => {
           if (version === versions.get(id)) directory.set(id, { time: now(), folders: data.folders });
           return data;
         });

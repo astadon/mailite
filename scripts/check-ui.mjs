@@ -46,11 +46,19 @@ try {
     let json = {};
     if (path === '/api/session') json = { csrfToken };
     if (path === '/api/accounts') {
+      json.progressiveFolders = true;
       json.accounts = ['a', 'b', 'c'].map(id => ({ id, email: id + '.long-mail-address@example.com', provider: 'gmail' }));
     }
-    if (path.endsWith('/folders') && id === 'a' && !url.search) await foldersPending;
+    if (path.endsWith('/folders') && id === 'a' && url.searchParams.has('progressive') && !url.searchParams.has('revision')) await foldersPending;
     if (path.endsWith('/folders')) json.folders = [{ path: 'INBOX', name: 'INBOX', unread: id === 'b' ? 12 : 0 }];
-    if (path.endsWith('/folders') && id === 'c' && url.search && holdSlow) {
+    if (path.endsWith('/folders') && id === 'a' && url.searchParams.has('progressive')) {
+      const detail = url.searchParams.has('revision');
+      json.revision = 4;
+      json.more = !detail;
+      if (detail) json.folders[0].unread = 99;
+      json.folders.push({ path: 'Archive', name: 'Archive', unread: detail ? 7 : 0 });
+    }
+    if (path.endsWith('/folders') && id === 'c' && url.searchParams.has('inboxOnly') && holdSlow) {
       await slowPending;
       json.folders[0].unread = 99;
     }
@@ -93,6 +101,8 @@ try {
   await page.locator('.message-item').getByText('Test a').waitFor();
   await page.getByText('摘要 a').waitFor();
   releaseFolders();
+  await page.locator('#folder-list .unread-badge').filter({hasText:/^7$/}).waitFor();
+  assert.equal(await page.locator('#folder-list .unread-badge').count(), 1, '后台目录不能覆盖最新收件箱计数');
   const click = selector => page.locator(selector).first().click();
   for (let i = 0; i < 2; i++) {
     await click('.message-item');

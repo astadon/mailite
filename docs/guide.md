@@ -239,7 +239,7 @@ npm run desktop:build
 产物：
 
 - `src-tauri/target/release/bundle/macos/Mailite.app`
-- `src-tauri/target/release/bundle/dmg/Mailite_0.4.0_aarch64.dmg`
+- `src-tauri/target/release/bundle/dmg/Mailite_0.4.1_aarch64.dmg`
 
 应用行为：
 

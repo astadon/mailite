@@ -54,7 +54,13 @@ fn decode(name: &str) -> String {
     out.push_str(rest);
     out
 }
-pub(super) fn err(_: imap::Error) -> String {
+pub(super) fn err(e: imap::Error) -> String {
+    if matches!(
+        e,
+        imap::Error::Io(_) | imap::Error::ConnectionLost | imap::Error::Bye(_)
+    ) {
+        return pool::LOST.into();
+    }
     "IMAP 操作失败，请检查网络、授权码或文件夹权限。".into()
 }
 fn folders<T: std::io::Read + std::io::Write>(
@@ -115,6 +121,107 @@ fn folders<T: std::io::Read + std::io::Write>(
     out.sort_by_key(|x| x["specialUse"] != "\\Inbox");
     Ok(out)
 }
+#[derive(Clone, Default)]
+pub(super) struct Directory {
+    rows: Vec<Value>,
+    checked: HashMap<String, std::time::Instant>,
+    revision: u64,
+}
+
+impl Directory {
+    fn merge(&mut self, rows: Vec<Value>, force: bool) {
+        let old: HashMap<_, _> = self.rows.iter().map(|r| (string(&r["path"]), r)).collect();
+        self.rows = rows
+            .into_iter()
+            .map(|mut row| {
+                if let Some(prev) = old.get(string(&row["path"])) {
+                    for key in ["unread", "messages"] {
+                        if row[key].is_null() && prev[key].is_number() {
+                            row[key] = prev[key].clone();
+                        }
+                    }
+                }
+                row
+            })
+            .collect();
+        self.checked
+            .retain(|_, time| !force && time.elapsed() < Duration::from_secs(120));
+        self.revision += 1;
+    }
+
+    fn missing(&self) -> impl Iterator<Item = usize> + '_ {
+        self.rows.iter().enumerate().filter_map(|(i, r)| {
+            let path = string(&r["path"]);
+            (!path.eq_ignore_ascii_case("INBOX") && !self.checked.contains_key(path)).then_some(i)
+        })
+    }
+}
+
+// Never hold the directory lock over an IMAP round trip. Each background
+// request covers a bounded group and can be abandoned when switching accounts.
+fn progressive<T: std::io::Read + std::io::Write>(
+    s: &Service,
+    c: &mut imap::Session<T>,
+    id: &str,
+    p: &Params,
+    generation: u64,
+) -> Result<Response> {
+    let mut dir = s
+        .directories
+        .lock()
+        .unwrap()
+        .get(id)
+        .cloned()
+        .unwrap_or_default();
+    let revision = dir.revision;
+    let detail = p.contains_key("revision");
+    if detail {
+        if revision == 0 || get(p, "revision").parse::<u64>().ok() != Some(revision) {
+            return Ok(reply(json!({"folders":[]})));
+        }
+        for i in dir.missing().take(5).collect::<Vec<_>>() {
+            let row = &mut dir.rows[i];
+            let path = string(&row["path"]).to_owned();
+            match c.status(encode(&path), "(MESSAGES UNSEEN)") {
+                Ok(m) => {
+                    row["messages"] = json!(m.exists);
+                    row["unread"] = json!(m.unseen.unwrap_or_default());
+                }
+                Err(imap::Error::No(_) | imap::Error::Bad(_)) => {}
+                Err(e) => return Err(err(e)),
+            }
+            dir.checked.insert(path, std::time::Instant::now());
+        }
+    } else {
+        let mut rows = folders(c, false, false)?;
+        let inbox = folders(c, true, true)?.remove(0);
+        if let Some(row) = rows
+            .iter_mut()
+            .find(|r| string(&r["path"]).eq_ignore_ascii_case("INBOX"))
+        {
+            row["messages"] = inbox["messages"].clone();
+            row["unread"] = inbox["unread"].clone();
+        } else {
+            rows.insert(0, inbox);
+        }
+        dir.merge(rows, get(p, "force") == "1");
+    }
+    let more = dir.missing().next().is_some();
+    let mut dirs = s.directories.lock().unwrap();
+    let current = generation == s.generation.load(Ordering::Acquire)
+        && dirs.get(id).map_or(0, |d| d.revision) == revision;
+    if current {
+        dirs.insert(id.into(), dir.clone());
+        drop(dirs);
+        if !more || !detail {
+            let _ = s.db("folders", json!([id, dir.rows]));
+        }
+    }
+    Ok(reply(
+        json!({"folders":dir.rows, "revision":dir.revision, "more":more && current}),
+    ))
+}
+
 fn search(p: &Params) -> Result<String> {
     let mut terms = vec![];
     for k in ["search", "from", "to", "subject"] {
@@ -206,7 +313,32 @@ fn list<T: std::io::Read + std::io::Write>(
     let mut total = count as usize;
     let mut more = false;
     let mut uid = true;
-    let set = if !previews.is_empty() {
+    // Verify the UID range before downloading headers. A simultaneous expunge
+    // can hide arrivals in the difference between the two EXISTS counts.
+    let after = get(p, "afterUid").parse::<u32>().unwrap_or_default();
+    let previous = get(p, "previousTotal").parse::<u32>().unwrap_or_default();
+    let delta = p.contains_key("afterUid");
+    let set = if delta {
+        if after == 0
+            || after == u32::MAX
+            || validity.is_empty()
+            || get(p, "validity") != validity
+            || !(1..=50).contains(&count.saturating_sub(previous))
+            || previous == 0
+            || before != 0
+            || oldest
+            || !q.is_empty()
+            || !previews.is_empty()
+            || page != 1
+        {
+            return Ok(json!({"incremental":false}));
+        }
+        let ids = c.uid_search(format!("UID {}:*", after + 1)).map_err(err)?;
+        if ids.len() != (count - previous) as usize || ids.iter().any(|uid| *uid <= after) {
+            return Ok(json!({"incremental":false}));
+        }
+        ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+    } else if !previews.is_empty() {
         if get(p, "validity") != validity {
             return Ok(json!({"previews":[]}));
         }
@@ -259,7 +391,9 @@ fn list<T: std::io::Read + std::io::Write>(
     };
     let mut rows = vec![];
     if !set.is_empty() {
-        let query = if get(p, "headersOnly") == "1" && previews.is_empty() {
+        let query = if delta && get(p, "deferStructure") == "1" {
+            "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])"
+        } else if delta || (get(p, "headersOnly") == "1" && previews.is_empty()) {
             "(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])"
         } else {
             "(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER] BODY.PEEK[]<0.8192>)"
@@ -292,7 +426,7 @@ fn list<T: std::io::Read + std::io::Write>(
                 })
                 .unwrap_or_default();
             if !previews.is_empty() {
-                rows.push(json!({"uid":f.uid,"snippet":snippet}));
+                rows.push(json!({"uid":f.uid,"snippet":snippet,"hasAttachments":f.bodystructure().is_some_and(attachment)}));
                 continue;
             }
             m = metadata(f, m);
@@ -300,6 +434,7 @@ fn list<T: std::io::Read + std::io::Write>(
                 m.as_object_mut().unwrap().remove(k);
             }
             m["snippet"] = json!(snippet);
+            m["previewLoaded"] = json!(f.body().is_some());
             m["size"] = json!(f.size);
             m["hasAttachments"] = json!(f.bodystructure().is_some_and(attachment));
             rows.push(m);
@@ -311,6 +446,20 @@ fn list<T: std::io::Read + std::io::Write>(
     rows.sort_by_key(|m| m["uid"].as_u64());
     if !oldest {
         rows.reverse()
+    }
+    if delta {
+        if rows.len() != (count - previous) as usize
+            || rows
+                .iter()
+                .any(|row| row["uid"].as_u64().unwrap_or(0) <= after as u64)
+            || rows.windows(2).any(|pair| pair[0]["uid"] == pair[1]["uid"])
+        {
+            return Ok(json!({"incremental":false}));
+        }
+        return Ok(
+            json!({"incremental":true,"afterUid":after,"previousTotal":previous,"messages":rows,
+            "total":total,"page":1,"pageSize":size,"validity":validity}),
+        );
     }
     let next = rows.last().map(|m| m["uid"].clone());
     Ok(
@@ -347,10 +496,15 @@ pub fn execute<T: std::io::Read + std::io::Write>(
     p: &Params,
     v: &Value,
     generation: u64,
+    selected: &mut Option<(String, imap::types::Mailbox)>,
+    skipped: &mut bool,
 ) -> Result<Response> {
     let current = || s.generation.load(Ordering::Acquire) == generation;
     if path == ["folders"] {
         let only = get(p, "inboxOnly") == "1";
+        if !only && get(p, "progressive") == "1" {
+            return progressive(s, c, id, p, generation);
+        }
         let rows = folders(c, only, true)?;
         if !only && current() {
             let _ = s.db("folders", json!([id, rows]));
@@ -364,16 +518,23 @@ pub fn execute<T: std::io::Read + std::io::Write>(
     if folder.is_empty() || folder.chars().any(char::is_control) {
         return Err("文件夹无效".into());
     }
-    let mailbox = c.select(encode(folder)).map_err(err)?;
-    let validity = mailbox
-        .uid_validity
-        .map(|v| v.to_string())
-        .unwrap_or_default();
     let supplied = v["validity"].as_u64().map(|v| v.to_string());
     let expected = supplied
         .as_deref()
         .or_else(|| v["validity"].as_str())
         .unwrap_or(get(p, "validity"));
+    *skipped = pool::reusable(path, p, folder, expected, selected);
+    let mailbox = if *skipped {
+        selected.as_ref().unwrap().1.clone()
+    } else {
+        let m = c.select(encode(folder)).map_err(err)?;
+        *selected = Some((folder.into(), m.clone()));
+        m
+    };
+    let validity = mailbox
+        .uid_validity
+        .map(|v| v.to_string())
+        .unwrap_or_default();
     if !expected.is_empty()
         && expected != validity
         && (path.len() > 1 || p.contains_key("beforeUid"))
@@ -397,6 +558,16 @@ pub fn execute<T: std::io::Read + std::io::Write>(
             c.store("1:*", "+FLAGS.SILENT (\\Seen)").map_err(err)?;
         }
         s.generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(dir) = s.directories.lock().unwrap().get_mut(id) {
+            // Inbox STATUS is always live. Retain unaffected label counts.
+            dir.checked.remove(folder);
+            if let Some(target) = v["target"].as_str() {
+                dir.checked.remove(target);
+            }
+            if path.last() == Some(&"delete") {
+                dir.checked.clear();
+            }
+        }
         let _ = s.db("change", json!([id,folder,null,{"seen":true}]));
         return Ok(reply(json!({"ok":true,"folder":folder})));
     }
@@ -419,22 +590,44 @@ pub fn execute<T: std::io::Read + std::io::Write>(
             .collect::<Vec<_>>();
         let mut result = json!({"uid":ids[0],"count":ids.len(),"updated":ids.len()});
         if path[2] == "flags" {
+            let mut confirmed = None;
             for (key, flag) in [("seen", "Seen"), ("flagged", "Flagged")] {
                 if let Some(add) = v[key].as_bool() {
                     let sign = if add { "+" } else { "-" };
-                    c.uid_store(&set, format!("{sign}FLAGS.SILENT (\\{flag})"))
+                    let mode = if ids.len() == 1 {
+                        "FLAGS"
+                    } else {
+                        "FLAGS.SILENT"
+                    };
+                    let response = c
+                        .uid_store(&set, format!("{sign}{mode} (\\{flag})"))
                         .map_err(err)?;
+                    confirmed = response.iter().find(|f| f.uid == Some(ids[0])).map(|f| {
+                        (
+                            f.flags().contains(&Flag::Seen),
+                            f.flags().contains(&Flag::Flagged),
+                        )
+                    });
                     result[key] = json!(add)
                 }
             }
             if ids.len() == 1 {
-                let flags = c.uid_fetch(&set, "(UID FLAGS)").map_err(err)?;
-                let f = flags
-                    .iter()
-                    .find(|x| x.uid == Some(ids[0]))
-                    .ok_or("邮件已不存在")?;
-                result["seen"] = json!(f.flags().contains(&Flag::Seen));
-                result["flagged"] = json!(f.flags().contains(&Flag::Flagged));
+                let (seen, flagged) = match confirmed {
+                    Some(flags) => flags,
+                    None => {
+                        let flags = c.uid_fetch(&set, "(UID FLAGS)").map_err(err)?;
+                        let f = flags
+                            .iter()
+                            .find(|x| x.uid == Some(ids[0]))
+                            .ok_or("邮件已不存在")?;
+                        (
+                            f.flags().contains(&Flag::Seen),
+                            f.flags().contains(&Flag::Flagged),
+                        )
+                    }
+                };
+                result["seen"] = json!(seen);
+                result["flagged"] = json!(flagged);
             }
         } else {
             let caps = c.capabilities().map_err(err)?;
@@ -481,8 +674,18 @@ pub fn execute<T: std::io::Read + std::io::Write>(
             }
         }
         s.generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(dir) = s.directories.lock().unwrap().get_mut(id) {
+            // Inbox STATUS is always live. Retain unaffected label counts.
+            dir.checked.remove(folder);
+            if let Some(target) = v["target"].as_str() {
+                dir.checked.remove(target);
+            }
+            if path.last() == Some(&"delete") {
+                dir.checked.clear();
+            }
+        }
         let patch = if path[2] == "flags" {
-            v.clone()
+            result.clone()
         } else {
             Value::Null
         };
@@ -589,6 +792,29 @@ mod tests {
         assert!(valid_uid("1:*").is_err());
     }
     #[test]
+    fn status_cache_is_bounded_and_inbox_is_always_fresh() {
+        let mut dir = Directory::default();
+        dir.merge(
+            vec![
+                json!({"path":"INBOX","unread":3}),
+                json!({"path":"A","unread":4}),
+            ],
+            false,
+        );
+        dir.checked.insert("A".into(), std::time::Instant::now());
+        let rows = vec![
+            json!({"path":"INBOX","unread":1}),
+            json!({"path":"A"}),
+            json!({"path":"B"}),
+        ];
+        dir.merge(rows.clone(), false);
+        assert_eq!(dir.rows[0]["unread"], 1);
+        assert_eq!(dir.rows[1]["unread"], 4);
+        assert_eq!(dir.missing().collect::<Vec<_>>(), vec![2]);
+        dir.merge(rows, true);
+        assert_eq!(dir.missing().collect::<Vec<_>>(), vec![1, 2]);
+    }
+    #[test]
     fn loopback_imap() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -605,6 +831,8 @@ mod tests {
                 "FETCH",
                 "UID SEARCH",
                 "UID FETCH",
+                "UID SEARCH",
+                "UID FETCH",
             ] {
                 let mut line = String::new();
                 r.read_line(&mut line).unwrap();
@@ -613,10 +841,15 @@ mod tests {
                 let response = match command {
                     "STATUS" => "* STATUS INBOX (MESSAGES 2 UNSEEN 1)\r\n".into(),
                     "SELECT" => "* 2 EXISTS\r\n* OK [UIDVALIDITY 77] valid\r\n".into(),
+                    "UID SEARCH" if request.contains("UID 9:*") => "* SEARCH 9\r\n".into(),
                     "UID SEARCH" => "* SEARCH 8 9 10\r\n".into(),
                     "FETCH" | "UID FETCH" => {
                         let (seq, uid) = if command == "FETCH" {
                             assert!(request.starts_with("FETCH 2:2 "));
+                            (2, 9)
+                        } else if request.starts_with("UID FETCH 9 ") {
+                            assert!(!request.contains("BODY.PEEK[]"));
+                            assert!(!request.contains("BODYSTRUCTURE"));
                             (2, 9)
                         } else {
                             assert!(request.starts_with("UID FETCH 8 "));
@@ -641,6 +874,36 @@ mod tests {
         assert_eq!(folders(&mut c, true, true).unwrap()[0]["unread"], 1);
         let mailbox = c.select("INBOX").unwrap();
         assert_eq!(mailbox.uid_validity, Some(77));
+        let selected = Some(("INBOX".into(), mailbox));
+        let flags = ["messages", "9", "flags"];
+        assert!(pool::reusable(
+            &flags,
+            &Params::new(),
+            "INBOX",
+            "77",
+            &selected
+        ));
+        assert!(!pool::reusable(
+            &flags,
+            &Params::new(),
+            "INBOX",
+            "78",
+            &selected
+        ));
+        assert!(!pool::reusable(
+            &flags,
+            &Params::new(),
+            "other",
+            "77",
+            &selected
+        ));
+        assert!(!pool::reusable(
+            &["messages"],
+            &Params::new(),
+            "INBOX",
+            "77",
+            &selected
+        ));
         let mut p = Params::from([("pageSize".into(), "1".into())]);
         let page = list(&mut c, &p, "77", 2).unwrap();
         assert_eq!(page["messages"][0]["uid"], 9);
@@ -649,6 +912,16 @@ mod tests {
         assert_eq!(page["messages"][0]["flagged"], true);
         p.insert("beforeUid".into(), "9".into());
         assert_eq!(list(&mut c, &p, "77", 3).unwrap()["messages"][0]["uid"], 8);
+        p.remove("beforeUid");
+        p.insert("deferStructure".into(), "1".into());
+        p.insert("afterUid".into(), "8".into());
+        p.insert("previousTotal".into(), "1".into());
+        p.insert("validity".into(), "77".into());
+        assert_eq!(list(&mut c, &p, "78", 2).unwrap()["incremental"], false);
+        assert_eq!(list(&mut c, &p, "77", 52).unwrap()["incremental"], false);
+        let delta = list(&mut c, &p, "77", 2).unwrap();
+        assert_eq!(delta["incremental"], true);
+        assert_eq!(delta["messages"][0]["uid"], 9);
         thread.join().unwrap();
     }
 }

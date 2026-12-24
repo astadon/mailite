@@ -148,8 +148,16 @@ export const api = {
   deleteAccount: (id) => request(`/api/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   /** 文件夹列表 */
-  listFolders: (id, inboxOnly = false, signal) =>
-    request(`/api/accounts/${encodeURIComponent(id)}/folders${inboxOnly ? '?inboxOnly=1' : ''}`, { signal }),
+  listFolders: (id, inboxOnly = false, signal, options) => {
+    const params = new URLSearchParams();
+    if (inboxOnly) params.set('inboxOnly', '1');
+    else if (options) {
+      params.set('progressive', '1');
+      if (options.force) params.set('force', '1');
+      if (options.revision) params.set('revision', options.revision);
+    }
+    return request(`/api/accounts/${encodeURIComponent(id)}/folders${params.size ? '?' + params : ''}`, { signal });
+  },
 
   /** 邮件列表（unreadOnly 只看未读，flaggedOnly 只看星标） */
   listMessages: (id, { folder, page, pageSize, search, signal, background, oldest, filters, sync, headerPage, cursor, unreadOnly = false, flaggedOnly = false }) => {
@@ -168,6 +176,11 @@ export const api = {
     if (sync) {
       query.set('fast', '1');
       if (sync.validity) query.set('validity', sync.validity);
+      if (sync.afterUid) {
+        query.set('afterUid', sync.afterUid);
+        query.set('previousTotal', sync.previousTotal);
+        if (sync.deferStructure) query.set('deferStructure', '1');
+      }
       if (sync.known?.length) query.set('known', sync.known.join(','));
       if (sync.previews?.length) query.set('previews', sync.previews.join(','));
     }
@@ -239,10 +252,10 @@ export const api = {
     }),
 
   /** 将文件夹内全部邮件标记为已读 */
-  markFolderRead: (id, folder) =>
+  markFolderRead: (id, folder, validity) =>
     request(`/api/accounts/${encodeURIComponent(id)}/folders/read`, {
       method: 'POST',
-      body: { folder },
+      body: { folder, validity },
     }),
 
   /** 移动邮件到指定文件夹 */

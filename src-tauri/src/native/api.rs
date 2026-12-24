@@ -22,7 +22,9 @@ impl Service {
     }
     fn reset(&self) {
         self.network.fetch_add(1, Ordering::SeqCst);
+        self.generation.fetch_add(1, Ordering::SeqCst);
         self.pool.lock().unwrap().clear();
+        self.directories.lock().unwrap().clear();
         *self.stats.lock().unwrap() = json!({});
     }
     fn invalidate(&self, id: &str) -> Result<()> {
@@ -134,7 +136,7 @@ fn handle_api(
     match parts.as_slice() {
         ["accounts"] if m == Method::GET => {
             return Ok(reply(
-                json!({"accounts":store()?.list_public_accounts(),"realtime":true,"localCache":true,"prefetch":true}),
+                json!({"accounts":store()?.list_public_accounts(),"realtime":true,"progressiveFolders":true,"localCache":true,"prefetch":true}),
             ))
         }
         ["preferences"] => {
@@ -280,30 +282,85 @@ fn handle_api(
         transport::smtp(&a, &secret, settings, Some((&v, files)))?;
         return Ok(reply(json!({"ok":true})));
     }
-    let key = format!("{}:{}", id, parts.len() > 3 && m == Method::GET);
-    let old = s
-        .pool
-        .lock()
-        .unwrap()
-        .remove(&key)
-        .filter(|(t, _)| t.elapsed() < Duration::from_secs(90));
-    let mut session = match old {
-        Some((_, mut c)) => {
-            if c.noop().is_ok() {
-                c
-            } else {
-                transport::connect(s, &a, &secret, settings)?
-            }
-        }
-        _ => transport::connect(s, &a, &secret, settings)?,
+    let path = &parts[2..];
+    let lane = pool::lane(path, &m);
+    let key = (id.to_owned(), lane);
+    let start = std::time::Instant::now();
+    let mut cached = {
+        let mut idle = s.pool.lock().unwrap();
+        idle.retain(|_, entry| entry.used.elapsed() < Duration::from_secs(90));
+        idle.remove(&key)
     };
-    if network != s.network.load(Ordering::SeqCst) {
-        return Err("网络设置或账号已更改，请重试。".into());
+    let mut retried = false;
+    let mut reused = false;
+    let mut skipped = false;
+    let (result, mut entry) = loop {
+        if network != s.network.load(Ordering::SeqCst) {
+            return Err("网络设置或账号已更改，请重试。".into());
+        }
+        let mut entry = if let Some(mut conn) = cached.take() {
+            if conn.used.elapsed() >= Duration::from_secs(15) {
+                if conn.session.noop().is_err() {
+                    retried = true;
+                    continue;
+                }
+                conn.selected = None;
+            }
+            reused = true;
+            conn
+        } else {
+            pool::Connection {
+                session: transport::connect(s, &a, &secret, settings)?,
+                used: std::time::Instant::now(),
+                selected: None,
+            }
+        };
+        if network != s.network.load(Ordering::SeqCst) {
+            return Err("网络设置或账号已更改，请重试。".into());
+        }
+        let result = messages::execute(
+            s,
+            &mut entry.session,
+            id,
+            path,
+            &p,
+            &v,
+            generation,
+            &mut entry.selected,
+            &mut skipped,
+        );
+        match result {
+            Err(e) if !retried && pool::retry(reused, &m, path, &p, &e) => {
+                retried = true;
+                skipped = false;
+            }
+            Err(e) => return Err(e),
+            Ok(result) => break (result, entry),
+        }
+    };
+    if entry.session.take_all_unsolicited().len() > 0 {
+        entry.selected = None;
     }
-    let result = messages::execute(s, &mut session, id, &parts[2..], &p, &v, generation)?;
-    let mut pool = s.pool.lock().unwrap();
+    entry.used = std::time::Instant::now();
+    let mut idle = s.pool.lock().unwrap();
     if network == s.network.load(Ordering::SeqCst) {
-        pool.insert(key, (std::time::Instant::now(), session));
+        idle.insert(key, entry);
+        let mut stats = s.stats.lock().unwrap();
+        let row = &mut stats[id];
+        for (key, add) in [
+            ("requests", true),
+            ("reused", reused && !retried),
+            ("reconnects", retried),
+            ("savedSelect", skipped),
+        ] {
+            row[key] = json!(row[key].as_u64().unwrap_or(0) + u64::from(add));
+        }
+        row[match lane {
+            pool::Lane::Body => "bodyMs",
+            pool::Lane::Write => "writeMs",
+            pool::Lane::List => "listMs",
+            pool::Lane::Folders => "folderMs",
+        }] = json!(start.elapsed().as_millis());
     }
     Ok(result)
 }
