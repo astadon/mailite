@@ -1,8 +1,3 @@
-use aes_gcm::{
-    aead::{Aead, KeyInit},
-    Aes256Gcm, Nonce,
-};
-use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value as V};
 use sha2::{Digest, Sha256};
@@ -144,19 +139,8 @@ impl Cache {
         Ok(())
     }
     fn put(&self, id: &str, f: &str, k: &str, s: &str, data: &V) -> Result<()> {
-        let mut iv = [0; 12];
-        getrandom::fill(&mut iv).map_err(|_| "random")?;
         let plain = json!({"key":digest(json!([id,f,k,s])),"data":data}).to_string();
-        let encrypted = Aes256Gcm::new((&self.key).into())
-            .encrypt(Nonce::from_slice(&iv), plain.as_bytes())
-            .map_err(|_| "encrypt")?;
-        let (body, tag) = encrypted.split_at(encrypted.len() - 16);
-        let payload = format!(
-            "v1:{}:{}:{}",
-            B64.encode(iv),
-            B64.encode(tag),
-            B64.encode(body)
-        );
+        let payload = crate::config::encrypt_secret_with_key(&self.key, &plain)?;
         if payload.len() as u64 > self.limit.min(8 * MB) {
             return Err("oversize".into());
         }

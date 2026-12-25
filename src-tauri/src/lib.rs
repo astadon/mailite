@@ -1,7 +1,6 @@
 mod native;
 use native::Gateway;
 mod config;
-#[allow(dead_code)]
 mod native_mail;
 mod updates;
 
@@ -15,9 +14,9 @@ use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
 use tauri::RunEvent;
-use tauri::{Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
-use config::{ConfigStore, PublicAccount};
+use config::ConfigStore;
 
 struct AppState {
     store: Arc<Mutex<ConfigStore>>,
@@ -37,15 +36,6 @@ fn set_unread_badge(window: tauri::WebviewWindow, count: i64) -> Result<(), Stri
     #[cfg(not(target_os = "macos"))]
     let _ = (window, count);
     Ok(())
-}
-
-#[tauri::command]
-fn list_accounts(state: State<'_, AppState>) -> Result<Vec<PublicAccount>, String> {
-    let store = state
-        .store
-        .lock()
-        .map_err(|_| "配置状态不可用，请重启应用。".to_string())?;
-    Ok(store.list_public_accounts())
 }
 
 /// 通过健康检查确认本地服务已就绪，避免窗口先于服务打开出现连接失败。
@@ -182,7 +172,6 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(updates::Updates::default())
         .invoke_handler(tauri::generate_handler![
-            list_accounts,
             set_unread_badge,
             updates::check_update,
             updates::download_update,

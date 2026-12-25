@@ -27,7 +27,6 @@ export function applyAppearance(p) {
   const dark = p.theme === 'dark' || (p.theme === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
   root.dataset.theme = dark ? 'dark' : 'light';
   root.dataset.mode = p.theme;
-  root.classList.toggle('legacy-theme',!CSS.supports('color','light-dark(black, white)'));
   root.style.colorScheme = p.theme === 'system' ? 'light dark' : root.dataset.theme;
   for (const k of ['density','snippets','avatars','motion','pane','font']) root.dataset[k] = p[k];
   for (const k of ['sidebar','list']) root.style.setProperty('--'+k+'-width', p[k] ? p[k]+'px' : '');

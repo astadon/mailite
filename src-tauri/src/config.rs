@@ -149,7 +149,6 @@ impl ConfigStore {
         })
     }
 
-    #[allow(dead_code)]
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }
@@ -171,7 +170,6 @@ impl ConfigStore {
             .collect()
     }
 
-    #[allow(dead_code)]
     pub fn decrypt_secret(&self, payload: &str) -> Result<String, String> {
         decrypt_secret_with_key(&self.key, payload)
     }
@@ -440,7 +438,10 @@ fn write_private_new(path: &Path, data: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
-fn encrypt_secret_with_key(key: &[u8; KEY_BYTES], plain: &str) -> Result<String, String> {
+pub(crate) fn encrypt_secret_with_key(
+    key: &[u8; KEY_BYTES],
+    plain: &str,
+) -> Result<String, String> {
     let mut iv = [0u8; 12];
     getrandom::fill(&mut iv).map_err(|_| "无法加密凭据".to_string())?;
     let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| "无法加密凭据".to_string())?;
@@ -783,14 +784,12 @@ fn write_config(data_dir: &Path, config: &ConfigFile) -> Result<(), String> {
     Ok(())
 }
 
-#[allow(dead_code)]
 fn decode_base64(value: &str) -> Result<Vec<u8>, String> {
     BASE64
         .decode(value)
         .map_err(|_| "密文格式不正确。".to_string())
 }
 
-#[allow(dead_code)]
 pub(crate) fn decrypt_secret_with_key(
     key: &[u8; KEY_BYTES],
     payload: &str,

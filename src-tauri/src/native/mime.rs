@@ -5,7 +5,7 @@ use mail_parser::{
 };
 use serde_json::{json, Value};
 
-fn format_message_id(raw: &str) -> Option<String> {
+pub(super) fn format_message_id(raw: &str) -> Option<String> {
     let clean = raw
         .trim()
         .trim_start_matches('<')

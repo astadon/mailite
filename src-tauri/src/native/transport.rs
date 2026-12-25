@@ -384,24 +384,6 @@ fn split_recipients(raw: &str) -> Vec<String> {
     parts
 }
 
-fn normalize_msg_id(raw: &str) -> Option<String> {
-    let clean = raw
-        .trim()
-        .trim_start_matches('<')
-        .trim_end_matches('>')
-        .trim();
-    if clean.is_empty()
-        || clean.len() > 512
-        || !clean.contains('@')
-        || clean
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>'))
-    {
-        return None;
-    }
-    Some(format!("<{clean}>"))
-}
-
 fn compose(a: &PublicAccount, v: &Value, files: Files) -> Result<Message> {
     let mut msg = Message::builder().from(Mailbox::new(
         Some(a.label.clone()),
@@ -433,19 +415,19 @@ fn compose(a: &PublicAccount, v: &Value, files: Files) -> Result<Message> {
         return Err("标题或发件人包含换行符".into());
     }
     msg = msg.subject(subject);
-    if let Some(reply_id) = v["inReplyTo"].as_str().and_then(normalize_msg_id) {
+    if let Some(reply_id) = v["inReplyTo"].as_str().and_then(mime::format_message_id) {
         msg = msg.in_reply_to(reply_id);
     }
     let refs: Vec<String> = match &v["references"] {
         Value::Array(items) => items
             .iter()
             .filter_map(Value::as_str)
-            .filter_map(normalize_msg_id)
+            .filter_map(mime::format_message_id)
             .take(32)
             .collect(),
         Value::String(s) => s
             .split_whitespace()
-            .filter_map(normalize_msg_id)
+            .filter_map(mime::format_message_id)
             .take(32)
             .collect(),
         _ => Vec::new(),
