@@ -39,6 +39,8 @@ export function renderHtmlBody(
     doc.open();
     doc.write(buildMailDocument(html, size, dark, { remote, lang }));
     doc.close();
+    // 兜底为历史缓存邮件与所有合法链接补齐 target="_blank"，避免原地导航被父页 frame-src 'self' 静默拦截。
+    normalizeMailLinks(doc);
     // WebKit 禁止沙箱文档执行点击监听器。保留原生链接，由桌面导航代理处理。
     const scheme = matchMedia('(prefers-color-scheme: dark)');
     const originals = new Map();
@@ -242,6 +244,26 @@ function relativeLuminance({ r, g, b }) {
     return ratio <= 0.03928 ? ratio / 12.92 : ((ratio + 0.055) / 1.055) ** 2.4;
   };
   return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b);
+}
+
+export function normalizeMailLinks(doc) {
+  if (!doc) return;
+  for (const anchor of doc.querySelectorAll('a[href]')) {
+    let href = (anchor.getAttribute('href') || '').trim();
+    if (/^\/\/[^/]/.test(href)) {
+      href = 'https:' + href;
+      anchor.setAttribute('href', href);
+    }
+    const lower = href.toLowerCase();
+    if (lower.startsWith('http://') || lower.startsWith('https://') || lower.startsWith('mailto:')) {
+      anchor.setAttribute('target', '_blank');
+      anchor.setAttribute('rel', 'noopener noreferrer');
+    } else {
+      anchor.removeAttribute('href');
+      anchor.removeAttribute('target');
+      anchor.removeAttribute('rel');
+    }
+  }
 }
 
 /** 纯文本正文：保留换行，并把 http(s) 链接渲染为可点击链接。 */

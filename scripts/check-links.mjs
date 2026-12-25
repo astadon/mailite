@@ -28,7 +28,7 @@ const mailService = {
       <a class="cta" href="${action.replace('&','&amp;')}"><span>取消订阅</span></a></td></tr></table></div>
       <a href="//example.com/a"><b>官网</b></a>
       <a href="mailto:stop@example.com?subject=unsubscribe">邮件退订</a>
-      <a href="javascript:void(0)">无效链接</a>`).html;
+      <a href="javascript:void(0)">无效链接</a>`).html + '<a class="cached-cta" href="https://example.com/cached-no-target">历史缓存按钮</a>';
     return { ...messages.find(m => m.uid === Number(uid)), text: '详情 https://example.com/plain', html: Number(uid) === 1 ? html : '', attachments: [], to: [], cc: [] };
   },
 };
@@ -116,12 +116,13 @@ try {
     assert.equal(page.url(), app.url + '/');
   };
   await trigger(() => frame.getByText('取消订阅').click(), action);
+  await trigger(() => frame.getByText('历史缓存按钮').click(), 'https://example.com/cached-no-target');
   await trigger(() => frame.locator('a[href="https://example.com/a"]').press('Enter'), 'https://example.com/a');
   assert.equal(await frame.getByText('邮件退订').getAttribute('href'), 'mailto:stop@example.com?subject=unsubscribe');
   assert.equal(await frame.getByText('无效链接').getAttribute('href'), null);
   await open(2);
   await trigger(() => page.locator('.mail-text a').click(), 'https://example.com/plain');
-  assert.equal(opened.length, 3);
+  assert.equal(opened.length, 4);
   await page.evaluate(() => window.dispatchEvent(new CustomEvent('mailite-link-failed', { detail: 'https://example.com/plain' })));
   await page.getByRole('button', { name: '复制链接' }).waitFor();
   assert.deepEqual(errors, []);

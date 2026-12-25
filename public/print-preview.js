@@ -1,4 +1,5 @@
 import { displaySubject, formatFullTime, joinAddresses } from './mail-format.js';
+import { normalizeMailLinks } from './mail-body.js';
 
 /** 转义文本，避免主题或地址中的特殊字符破坏打印文档结构。 */
 export function escapeHtml(value) {
@@ -81,6 +82,7 @@ export function openPrintPreview(message, { prefs, makeButton, showModal, closeM
   frame.title = '打印预览';
   frame.setAttribute('sandbox', 'allow-same-origin allow-modals allow-popups allow-popups-to-escape-sandbox');
   frame.setAttribute('referrerpolicy', 'no-referrer');
+  frame.addEventListener('load', () => normalizeMailLinks(frame.contentDocument));
   frame.srcdoc = buildPrintDocument(message, prefs);
   body.append(frame);
 

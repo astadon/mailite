@@ -179,6 +179,14 @@ pub fn clean(msg: &mut Value, remote: bool) {
             }
         }
     }
+    fn rewrite_relative(raw: &str) -> Option<Cow<'_, str>> {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("//") && !trimmed.starts_with("///") {
+            Some(Cow::Owned(format!("https:{trimmed}")))
+        } else {
+            None
+        }
+    }
     let blocked = Arc::new(AtomicUsize::new(0));
     let count = blocked.clone();
     let mut sanitizer = ammonia::Builder::default();
@@ -201,12 +209,16 @@ pub fn clean(msg: &mut Value, remote: bool) {
             "size",
             "dir",
         ])
-        .url_relative(ammonia::UrlRelative::Deny)
+        .url_relative(ammonia::UrlRelative::Custom(Box::new(rewrite_relative)))
         .add_url_schemes(&["cid", "data"])
+        .set_tag_attribute_value("a", "target", "_blank")
         .attribute_filter(move |_, k, v| {
-            let lower = v.trim().to_ascii_lowercase();
+            let trimmed = v.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            let proto_relative = trimmed.starts_with("//") && !trimmed.starts_with("///");
             match k {
                 "style" if !safe_css(v) => None,
+                "href" if proto_relative => Some(Cow::Owned(format!("https:{trimmed}"))),
                 "href"
                     if !["http://", "https://", "mailto:"]
                         .iter()
@@ -215,9 +227,17 @@ pub fn clean(msg: &mut Value, remote: bool) {
                     None
                 }
                 "src" if lower.starts_with("cid:") => cid.get(&lower).cloned().map(Cow::Owned),
-                "src" if lower.starts_with("https://") || lower.starts_with("http://") => {
+                "src"
+                    if proto_relative
+                        || lower.starts_with("https://")
+                        || lower.starts_with("http://") =>
+                {
                     if remote {
-                        Some(Cow::Borrowed(v))
+                        Some(if proto_relative {
+                            Cow::Owned(format!("https:{trimmed}"))
+                        } else {
+                            Cow::Borrowed(trimmed)
+                        })
                     } else {
                         count.fetch_add(1, Ordering::Relaxed);
                         None
@@ -259,20 +279,26 @@ pub fn clean(msg: &mut Value, remote: bool) {
 }
 #[test]
 fn html_privacy() {
-    let mut v = json!({"text":"","html":r#"<style>.a{color:red}</style><style>.bad{position : fixed}</style><script>bad()</script><img src="CID:X"><img src="https://example.com/t"><a href="javascript:bad()">bad</a><a href="https://example.com/?a=1">ok</a><div style="background:url(https://example.com/t)">text</div><div style="position : fixed">x</div>"#,"attachments":[{"contentId":"x","base64":"AQID","contentType":"image/png"}]});
+    let mut v = json!({"text":"","html":r#"<style>.a{color:red}</style><style>.bad{position : fixed}</style><script>bad()</script><img src="CID:X"><img src="https://example.com/t"><img src="//example.com/p.png"><a href="javascript:bad()">bad</a><a href="https://example.com/?a=1">ok</a><a href="//example.com/rel">rel</a><div style="background:url(https://example.com/t)">text</div><div style="position : fixed">x</div>"#,"attachments":[{"contentId":"x","base64":"AQID","contentType":"image/png"}]});
     clean(&mut v, false);
     let html = v["html"].as_str().unwrap();
     assert!(
         html.contains("data:image/png;base64,AQID")
             && html.contains("color:red")
-            && html.contains("https://example.com/?a=1"),
+            && html.contains("https://example.com/?a=1")
+            && html.contains("https://example.com/rel")
+            && html.contains(r#"target="_blank""#)
+            && html.contains(r#"rel="noopener noreferrer""#),
         "{html}"
     );
     assert!(
-        !html.contains("script") && !html.contains("example.com/t") && !html.contains("position"),
+        !html.contains("script")
+            && !html.contains("example.com/t")
+            && !html.contains("example.com/p.png")
+            && !html.contains("position"),
         "{html}"
     );
-    assert_eq!(v["blockedRemoteImages"], 1);
+    assert_eq!(v["blockedRemoteImages"], 2);
 }
 
 #[test]
